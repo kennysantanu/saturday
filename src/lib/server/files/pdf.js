@@ -30,19 +30,19 @@ export async function pdfReadiness() {
 }
 export async function generateDocumentPdf({ id, scope = 'documents', token }, origin = 'manual') {
 	if (rendering) reject('BUSY', 'Another PDF is generating. Try again shortly.');
-	const readiness = await pdfReadiness();
-	if (!readiness.ready) reject('RENDERER_UNAVAILABLE', readiness.message);
-	const source = await withFileLock(async (m) => {
-		const d = entryFor(m, id, scope);
-		checkToken(d.token, token);
-		if (fileType(d.key).type !== 'html')
-			reject('UNSUPPORTED_FORMAT', 'PDF generation requires saved HTML.');
-		return { html: await readText(d), filename: d.key.split('/').at(-1) };
-	});
 	rendering = true;
 	let browser;
 	let timer;
 	try {
+		const readiness = await pdfReadiness();
+		if (!readiness.ready) reject('RENDERER_UNAVAILABLE', readiness.message);
+		const source = await withFileLock(async (m) => {
+			const d = entryFor(m, id, scope);
+			checkToken(d.token, token);
+			if (fileType(d.key).type !== 'html')
+				reject('UNSUPPORTED_FORMAT', 'PDF generation requires saved HTML.');
+			return { html: await readText(d), filename: d.key.split('/').at(-1) };
+		});
 		browser = await puppeteer.launch({ headless: true, timeout: 30000 });
 		timer = setTimeout(() => browser?.close().catch(() => {}), 45000);
 		const page = await browser.newPage();
@@ -128,7 +128,10 @@ export async function generateDocumentPdf({ id, scope = 'documents', token }, or
 		);
 	} finally {
 		clearTimeout(timer);
-		await browser?.close();
-		rendering = false;
+		try {
+			await browser?.close();
+		} finally {
+			rendering = false;
+		}
 	}
 }
