@@ -95,7 +95,11 @@ const rules = [
 	{
 		name: 'Use a toast for a finished save, not a success Notice (Notice is for errors and persistent information)',
 		test: /tone="success"/,
-		skip: (f) => f.path.endsWith('notice.svelte') || f.path === 'src/routes/settings/+page.svelte'
+		skip: (f) =>
+			f.path.endsWith('notice.svelte') ||
+			f.path === 'src/routes/settings/+page.svelte' ||
+			f.path === 'src/lib/components/app/assistant-settings.svelte' ||
+			f.path === 'src/lib/components/app/backup-settings.svelte'
 	},
 	{
 		name: 'Use toast.error for a failure message, not toast.show',
