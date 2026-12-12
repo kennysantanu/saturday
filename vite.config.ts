@@ -8,6 +8,9 @@ import { readBuildInfo } from './scripts/build-info.mjs';
 await generateExtensions();
 
 export default defineConfig({
+	resolve: {
+		dedupe: ['svelte', 'zod', '@lucide/svelte']
+	},
 	define: { __SATURDAY_BUILD_INFO__: JSON.stringify(readBuildInfo()) },
 	plugins: [
 		tailwindcss(),
