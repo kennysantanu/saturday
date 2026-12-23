@@ -13,6 +13,8 @@
 	import { networkDetailUrl } from '$lib/network-navigation.js';
 	import Plus from '@lucide/svelte/icons/plus';
 	import Pencil from '@lucide/svelte/icons/pencil';
+	import UnlinkIcon from '@lucide/svelte/icons/unlink';
+	import ActionMenu from '$lib/components/app/action-menu.svelte';
 	import Link2 from '@lucide/svelte/icons/link-2';
 	import CalendarPlus from '@lucide/svelte/icons/calendar-plus';
 	import PageHeader from '$lib/components/app/page-header.svelte';
@@ -24,6 +26,7 @@
 	import { UnsavedChanges } from '$lib/unsaved.svelte';
 	import DueBadge from '$lib/components/app/due-badge.svelte';
 	import EmptyState from '$lib/components/app/empty-state.svelte';
+	import ExpandableText from '$lib/components/app/expandable-text.svelte';
 	import LinkedItem from '$lib/components/app/linked-item.svelte';
 	import Pagination from '$lib/components/app/pagination.svelte';
 	import NetworkJobPicker from '$lib/components/app/network-job-picker.svelte';
@@ -224,11 +227,11 @@
 				Unlink {noteLossLabel}? The note saved on this link will be deleted with it.
 			</p>
 			{#if form.noteLoss.note}
-				<p
-					class="mt-2 line-clamp-3 rounded-[var(--r-group)] border border-border/70 bg-background/70 px-3 py-2 text-sm break-words whitespace-pre-wrap text-foreground"
+				<div
+					class="mt-2 min-w-0 rounded-[var(--r-group)] border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground"
 				>
-					{form.noteLoss.note}
-				</p>
+					<ExpandableText text={form.noteLoss.note} limit={180} lines={3} />
+				</div>
 			{/if}
 			<form
 				method="POST"
@@ -305,22 +308,13 @@
 				subtitle={`${job.company_name}${!job.is_active ? ' · Closed' : ''}`}
 				note={job.job_link.notes}
 			>
-				{#snippet actions()}
-					<Button
-						variant="ghost"
-						size="sm"
-						onclick={() => {
-							noteJob = job.id;
-							noteJobTitle = job.job_title;
-							noteText = job.job_link.notes ?? '';
-							noteOpen = true;
-						}}><Pencil data-icon="inline-start" />Edit link note</Button
-					>
+				{#snippet headerAction()}
 					<form
 						id={`unlink-job-${job.id}`}
 						method="POST"
 						action={formAction('unlink')}
 						use:enhance={enhanceNetwork}
+						hidden
 					>
 						<input
 							type="hidden"
@@ -330,26 +324,53 @@
 								type="hidden"
 								name="confirm_note_loss"
 								value="1"
-							/>{/if}<Button
-							type="submit"
-							variant="ghost"
-							size="sm"
-							aria-label={`Unlink ${job.job_title}`}
-							onclick={(event) => {
-								const savedNote = job.job_link.notes?.trim();
-								if (savedNote) {
-									event.preventDefault();
-									unlinkJob = {
-										id: job.id,
-										title: job.job_title,
-										company: job.company_name,
-										note: savedNote
-									};
-									unlinkOpen = true;
-								}
-							}}>Unlink</Button
-						>
+							/>{/if}
 					</form>
+					<noscript>
+						<form method="POST" action={formAction('unlink')}>
+							<input type="hidden" name="job_id" value={job.id} />
+							<Button type="submit" variant="ghost" size="sm" aria-label={`Unlink ${job.job_title}`}
+								>Unlink</Button
+							>
+						</form>
+					</noscript>
+					<ActionMenu
+						label={`More actions for ${job.job_title}`}
+						items={[
+							{
+								label: 'Edit link note',
+								icon: Pencil,
+								onselect: () => {
+									noteJob = job.id;
+									noteJobTitle = job.job_title;
+									noteText = job.job_link.notes ?? '';
+									noteOpen = true;
+								}
+							},
+							{
+								label: 'Unlink',
+								icon: UnlinkIcon,
+								destructive: true,
+								separated: true,
+								onselect: () => {
+									const savedNote = job.job_link.notes?.trim();
+									if (savedNote) {
+										unlinkJob = {
+											id: job.id,
+											title: job.job_title,
+											company: job.company_name,
+											note: savedNote
+										};
+										unlinkOpen = true;
+									} else {
+										(
+											document.getElementById(`unlink-job-${job.id}`) as HTMLFormElement | null
+										)?.requestSubmit();
+									}
+								}
+							}
+						]}
+					/>
 				{/snippet}
 			</LinkedItem>
 		{/each}
@@ -541,10 +562,10 @@
 	destructive
 >
 	{#if unlinkJob?.note}
-		<p
-			class="line-clamp-3 rounded-[var(--r-group)] border bg-muted/40 px-3 py-2 text-sm break-words whitespace-pre-wrap text-foreground"
+		<div
+			class="min-w-0 rounded-[var(--r-group)] border bg-muted/40 px-3 py-2 text-sm text-foreground"
 		>
-			{unlinkJob.note}
-		</p>
+			<ExpandableText text={unlinkJob.note} limit={180} lines={3} />
+		</div>
 	{/if}
 </ConfirmDialog>

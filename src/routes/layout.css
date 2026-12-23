@@ -542,8 +542,17 @@ p {
 #job-information[open] > summary > svg {
 	rotate: 180deg;
 }
+.content-expander,
+.expandable-text {
+	display: flex;
+	flex-direction: column;
+}
+.expandable-text {
+	white-space: normal;
+}
 .content-expander > summary,
 .expandable-text > summary {
+	order: 1;
 	cursor: pointer;
 	list-style: none;
 	border-radius: 4px;
@@ -561,6 +570,9 @@ p {
 	font-size: 0.875rem;
 	font-weight: 550;
 }
+.content-expander > summary {
+	margin-top: 0.75rem;
+}
 .expandable-text .expand-label,
 .expandable-text .collapse-label {
 	display: block;
@@ -572,6 +584,9 @@ details[open] > summary > .expand-label,
 }
 details[open] > summary > .collapse-label {
 	display: inline;
+}
+.expandable-text[open] > summary > .collapse-label {
+	display: block;
 }
 .expandable-text:not([open]) .collapse-label {
 	display: none;
@@ -821,6 +836,14 @@ details[open] > summary > .collapse-label {
 	background: transparent;
 }
 /* Match the 48rem dialog-sheet breakpoint for action layout. */
+@media (width < 48rem) {
+	[data-slot='dialog-footer'].dialog-edit-actions {
+		flex-direction: column;
+	}
+	.dialog-edit-actions > [data-variant='destructive'] {
+		margin-bottom: 12px;
+	}
+}
 @media (width >= 48rem) {
 	.dialog-edit-actions > [data-variant='destructive'] {
 		margin-right: auto;
@@ -941,11 +964,22 @@ details[open] > summary > .collapse-label {
 	place-items: center;
 	padding-inline: 4px 12px;
 }
+.attention-expander > summary {
+	margin-top: 0;
+	padding: 0 16px;
+	border-radius: 0;
+}
+.attention-expander[open] > summary {
+	border-top: 1px solid var(--border);
+}
 @media (width >= 40rem) {
 	.attention-link {
 		grid-template-columns: 36px minmax(0, 1fr) auto;
 		grid-template-areas: 'mark text when';
 		gap: 12px;
+		padding-inline: 20px;
+	}
+	.attention-expander > summary {
 		padding-inline: 20px;
 	}
 	.attention-when {
@@ -960,11 +994,13 @@ details[open] > summary > .collapse-label {
 	}
 }
 @media (hover: hover) {
-	.attention-link:hover {
+	.attention-link:hover,
+	.attention-expander > summary:hover {
 		background: var(--muted);
 	}
 }
-.attention-link:focus-visible {
+.attention-link:focus-visible,
+.attention-expander > summary:focus-visible {
 	outline-offset: -4px;
 	border-radius: var(--r-group);
 }
@@ -1782,7 +1818,6 @@ html {
 	[data-slot='dialog-content'][data-state='closed'] {
 		animation: sheet-out 160ms ease-in forwards;
 	}
-	[data-slot='button'].h-7,
 	summary {
 		min-height: 36px;
 	}
@@ -1793,6 +1828,9 @@ html {
 	button,
 	.action-menu-item {
 		min-height: 44px;
+	}
+	[data-slot='button'] {
+		min-width: 44px;
 	}
 	[data-slot='dialog-close'] {
 		min-width: 44px;

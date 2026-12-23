@@ -118,16 +118,15 @@
 	</form>
 {/snippet}
 
-{#snippet attentionRows(items: Item[], continued: boolean)}
+{#snippet attentionRows(items: Item[], previousBucket = '')}
 	{#each items as item, index (item.key)}
-		{#if index === 0 || item.bucket !== items[index - 1].bucket}
+		{@const prior = index === 0 ? previousBucket : items[index - 1].bucket}
+		{#if item.bucket !== prior}
 			<h4 class="group-title">
 				{bucketLabel(item.bucket)}
-				<span class="font-normal text-muted-foreground"
-					>{continued
-						? `· ${items.filter((x) => x.bucket === item.bucket).length} more`
-						: `(${attention.counts[item.bucket]})`}</span
-				>
+				{#if !previousBucket}<span class="font-normal text-muted-foreground"
+						>({attention.counts[item.bucket]})</span
+					>{/if}
 			</h4>
 		{/if}
 		<AttentionRow
@@ -212,18 +211,20 @@
 						/>
 					{:else}
 						<Card.Root class="gap-0 divide-y divide-border overflow-hidden p-0">
-							{@render attentionRows(shown.first, false)}
+							{@render attentionRows(shown.first)}
+							{#if shown.rest.length}
+								<details class="content-expander attention-expander" id="more-needs-attention">
+									<summary
+										><span class="expand-label">Show {shown.rest.length} more</span><span
+											class="collapse-label">Show less</span
+										></summary
+									>
+									<div class="divide-y divide-border">
+										{@render attentionRows(shown.rest, shown.first.at(-1)?.bucket ?? '')}
+									</div>
+								</details>
+							{/if}
 						</Card.Root>
-						{#if shown.rest.length}
-							<details class="disclosure">
-								<summary>Show {shown.rest.length} more</summary>
-								<div class="disclosure-body">
-									<Card.Root class="gap-0 divide-y divide-border overflow-hidden p-0">
-										{@render attentionRows(shown.rest, true)}
-									</Card.Root>
-								</div>
-							</details>
-						{/if}
 					{/if}
 				</section>
 				{#if data.errors.upcoming || data.upcoming.length > 0}

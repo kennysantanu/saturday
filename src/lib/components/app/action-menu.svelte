@@ -41,6 +41,7 @@
 				{disabled}
 				variant="ghost"
 				size="icon"
+				class="max-sm:size-11"
 				aria-label={label}
 				title={label}><EllipsisVertical aria-hidden="true" /></Button
 			>

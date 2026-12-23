@@ -32,6 +32,7 @@
 		<Button
 			variant="outline"
 			size={compact ? 'icon' : 'default'}
+			class={compact ? 'max-sm:size-11' : undefined}
 			aria-label={compact ? 'Previous page' : undefined}
 			title={compact ? 'Previous page' : undefined}
 			href={typeof previous === 'string' ? previous : undefined}
@@ -45,6 +46,7 @@
 		<Button
 			variant="outline"
 			size={compact ? 'icon' : 'default'}
+			class={compact ? 'max-sm:size-11' : undefined}
 			aria-label={compact ? 'Next page' : undefined}
 			title={compact ? 'Next page' : undefined}
 			href={typeof next === 'string' ? next : undefined}

@@ -118,6 +118,80 @@ test('job and person reminder UI supports fixed schedules, dismissal, past editi
 			await settle();
 			await settle();
 		};
+		const assertReminderEditLayout = async (selector, { mobile, expectDismiss }) => {
+			const layout = await page.$eval(selector, (card) => {
+				const rect = (el) => {
+					const r = el.getBoundingClientRect();
+					return {
+						top: r.top,
+						bottom: r.bottom,
+						left: r.left,
+						right: r.right,
+						width: r.width,
+						height: r.height
+					};
+				};
+				const cs = getComputedStyle(card);
+				const cardRect = rect(card);
+				const cardInnerRight =
+					cardRect.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth);
+				const header = card.firstElementChild;
+				const badge = header.querySelector('[data-slot="badge"]');
+				const btn = card.querySelector('button[aria-label^="Edit reminder"]');
+				const icon = btn?.querySelector('svg');
+				const body = header.nextElementSibling;
+				const dismiss = card.querySelector('button[type="submit"]');
+				return {
+					ariaLabel: btn?.getAttribute('aria-label') ?? '',
+					title: btn?.getAttribute('title') ?? '',
+					card: cardRect,
+					cardInnerRight,
+					header: rect(header),
+					badge: badge ? rect(badge) : null,
+					btn: btn ? rect(btn) : null,
+					btnText: btn?.innerText.trim() ?? '',
+					icon: icon ? rect(icon) : null,
+					body: body ? rect(body) : null,
+					dismiss: dismiss ? rect(dismiss) : null
+				};
+			});
+			assert(layout.ariaLabel.startsWith('Edit reminder'), JSON.stringify(layout));
+			assert.equal(layout.title, 'Edit reminder');
+			assert(layout.badge && layout.btn && layout.icon, JSON.stringify(layout));
+			assert.equal(layout.btnText, '', JSON.stringify(layout));
+			assert(layout.btn.left > layout.badge.left, JSON.stringify(layout));
+			assert(layout.btn.left >= layout.badge.right - 1, JSON.stringify(layout));
+			assert(Math.abs(layout.btn.right - layout.header.right) <= 2, JSON.stringify(layout));
+			assert(Math.abs(layout.btn.right - layout.cardInnerRight) <= 2, JSON.stringify(layout));
+			assert(layout.btn.right <= layout.card.right + 1, JSON.stringify(layout));
+			assert(
+				layout.btn.top >= layout.header.top - 1 && layout.btn.bottom <= layout.header.bottom + 1,
+				JSON.stringify(layout)
+			);
+			assert(layout.body && layout.body.top >= layout.header.bottom - 1, JSON.stringify(layout));
+			if (expectDismiss) {
+				assert(layout.dismiss, JSON.stringify(layout));
+				assert(layout.btn.bottom <= layout.dismiss.top + 1, JSON.stringify(layout));
+			} else {
+				assert.equal(layout.dismiss, null);
+			}
+			if (mobile) {
+				assert(layout.btn.width >= 44 && layout.btn.height >= 44, JSON.stringify(layout));
+			}
+			assert(Math.abs(layout.btn.width - layout.btn.height) <= 1, JSON.stringify(layout));
+			assert(
+				Math.abs(
+					layout.icon.left + layout.icon.width / 2 - (layout.btn.left + layout.btn.width / 2)
+				) <= 1.5,
+				JSON.stringify(layout)
+			);
+			assert(
+				Math.abs(
+					layout.icon.top + layout.icon.height / 2 - (layout.btn.top + layout.btn.height / 2)
+				) <= 1.5,
+				JSON.stringify(layout)
+			);
+		};
 		step = 'responsive edit and midnight display';
 		for (const width of [320, 640, 767, 768, 1280]) {
 			await page.setViewport({ width, height: 900 });
@@ -139,8 +213,16 @@ test('job and person reminder UI supports fixed schedules, dismissal, past editi
 					'09:30'
 				)
 			);
+			await assertReminderEditLayout(`[data-reminder-id="${midnight.id}"]`, {
+				mobile: width < 640,
+				expectDismiss: true
+			});
+			await assertReminderEditLayout(`[data-reminder-id="${timed.id}"]`, {
+				mobile: width < 640,
+				expectDismiss: true
+			});
 			await page
-				.locator(`[data-reminder-id="${midnight.id}"] button::-p-text(Edit reminder)`)
+				.locator(`[data-reminder-id="${midnight.id}"] button[aria-label^="Edit reminder"]`)
 				.click();
 			await page.waitForSelector('#reminder-time');
 			assert.equal(await page.$eval('#reminder-time', (e) => e.value), '00:00');
@@ -156,7 +238,8 @@ test('job and person reminder UI supports fixed schedules, dismissal, past editi
 			);
 			assert.equal(geometry.length, 3);
 			if (width < 768) {
-				assert(geometry[2].top < geometry[1].top && geometry[1].top < geometry[0].top);
+				assert(geometry[0].top < geometry[1].top && geometry[1].top < geometry[2].top);
+				assert(geometry[1].top - geometry[0].bottom > geometry[2].top - geometry[1].bottom);
 				assert(geometry.every((r) => Math.abs(r.width - geometry[0].width) < 1));
 			} else assert(Math.abs(geometry[0].top - geometry[2].top) < 2);
 			assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -184,13 +267,21 @@ test('job and person reminder UI supports fixed schedules, dismissal, past editi
 		assert.equal(reminders.listReminders({ job_id: j.id, view: 'inactive' }).total, 1);
 		await page.locator('summary::-p-text(Past reminders)').click();
 		const past = `[data-reminder-id="${created.id}"]`;
-		assert.equal(
-			await page
-				.$$eval(past + ' button', (els) => els.map((e) => e.textContent.trim()))
-				.then((x) => x.join(',')),
-			'Edit reminder'
+		assert.equal(await page.$$eval(past + ' button', (els) => els.length), 1);
+		assert.equal(await page.$eval(past + ' button', (el) => el.innerText.trim()), '');
+		assert(
+			(await page.$eval(past + ' button', (el) => el.getAttribute('aria-label'))).startsWith(
+				'Edit reminder'
+			)
 		);
-		await page.locator(past + ' button').click();
+		await assertReminderEditLayout(past, { mobile: false, expectDismiss: false });
+		await page.setViewport({ width: 320, height: 900 });
+		await settle();
+		assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+		await assertReminderEditLayout(past, { mobile: true, expectDismiss: false });
+		await page.setViewport({ width: 1280, height: 900 });
+		await settle();
+		await page.locator(past + ' button[aria-label^="Edit reminder"]').click();
 		await page.waitForSelector('#reminder-note');
 		await page.locator('#reminder-note').fill('Edited while inactive');
 		await save();

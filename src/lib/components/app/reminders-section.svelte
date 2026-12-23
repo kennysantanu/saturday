@@ -18,7 +18,7 @@
 	import Pagination from './pagination.svelte';
 	import { UnsavedChanges } from '$lib/unsaved.svelte';
 	import { enhanceWithFocus, withPending, focusFirstError } from '$lib/forms';
-	import { formatDateTime } from '$lib/format';
+	import { formatDateTime, formatReminder } from '$lib/format';
 	import type { Reminder, ReminderPage, ReminderDraft } from '$lib/reminders';
 	import { reminderDraft } from '$lib/activity-drafts.js';
 	let {
@@ -68,6 +68,13 @@
 		draft = reminderDraft({ today, entry });
 		open = true;
 	}
+	function editLabel(entry: Reminder) {
+		const schedule = formatReminder(entry.scheduled_at);
+		const note = entry.note?.trim().replace(/\s+/g, ' ');
+		if (!note) return `Edit reminder: ${schedule}`;
+		const summary = note.length > 60 ? `${note.slice(0, 60).trimEnd()}…` : note;
+		return `Edit reminder: ${summary} · ${schedule}`;
+	}
 	$effect(() => {
 		if (!form?.errors) return;
 		const { action, errors: formErrors, values: formValues } = form;
@@ -113,6 +120,19 @@
 	};
 </script>
 
+{#snippet reminderEditButton(entry: Reminder)}
+	<Button
+		variant="ghost"
+		size="icon-sm"
+		class="shrink-0 max-sm:size-11"
+		onclick={() => edit(entry)}
+		title="Edit reminder"
+		aria-label={editLabel(entry)}
+	>
+		<Pencil class="size-4" aria-hidden="true" />
+	</Button>
+{/snippet}
+
 <SectionCard id="reminders" title="Reminders" class="compact-card" contentClass="space-y-3">
 	{#snippet action()}<Button variant="ghost" size="sm" onclick={() => edit(null)}
 			><Plus data-icon="inline-start" />Add reminder</Button
@@ -127,7 +147,14 @@
 	{#if !data.active.total}<p class="text-sm text-muted-foreground">No active reminders.</p>{/if}
 	{#each data.active.reminders as entry (entry.id)}
 		<div class="space-y-3 rounded-[var(--r-group)] border p-3" data-reminder-id={entry.id}>
-			<ReminderBadge schedule={entry.scheduled_at} now={data.now} />
+			<div class="flex items-center justify-between gap-2">
+				<ReminderBadge
+					schedule={entry.scheduled_at}
+					now={data.now}
+					class="h-auto min-h-5 max-w-full min-w-0 shrink text-left whitespace-normal"
+				/>
+				{@render reminderEditButton(entry)}
+			</div>
 			{#if entry.note}<ExpandableText text={entry.note} limit={160} lines={3} />{:else}<p
 					class="text-sm"
 				>
@@ -141,9 +168,6 @@
 						type="submit">Dismiss reminder</Button
 					>
 				</form>
-				<Button variant="ghost" size="sm" onclick={() => edit(entry)}
-					><Pencil data-icon="inline-start" />Edit reminder</Button
-				>
 			</div>
 		</div>
 	{/each}
@@ -165,7 +189,14 @@
 						class="space-y-3"
 						data-reminder-id={entry.id}
 					>
-						<ReminderBadge schedule={entry.scheduled_at} now="" />
+						<div class="flex items-center justify-between gap-2">
+							<ReminderBadge
+								schedule={entry.scheduled_at}
+								now=""
+								class="h-auto min-h-5 max-w-full min-w-0 shrink text-left whitespace-normal"
+							/>
+							{@render reminderEditButton(entry)}
+						</div>
 						{#if entry.note}<ExpandableText text={entry.note} limit={160} lines={3} />{:else}<p
 								class="text-sm"
 							>
@@ -174,9 +205,6 @@
 						<p class="text-sm text-muted-foreground">
 							Dismissed {formatDateTime(entry.dismissed_at!)}
 						</p>
-						<Button variant="ghost" size="sm" onclick={() => edit(entry)}
-							><Pencil data-icon="inline-start" />Edit reminder</Button
-						>
 					</div>{/each}
 				<Pagination
 					compact

@@ -12,6 +12,8 @@
 	import Plus from '@lucide/svelte/icons/plus';
 	import Star from '@lucide/svelte/icons/star';
 	import Pencil from '@lucide/svelte/icons/pencil';
+	import UnlinkIcon from '@lucide/svelte/icons/unlink';
+	import ActionMenu from '$lib/components/app/action-menu.svelte';
 	import ExternalLink from '@lucide/svelte/icons/external-link';
 	import FileText from '@lucide/svelte/icons/file-text';
 	import Link2 from '@lucide/svelte/icons/link-2';
@@ -61,12 +63,20 @@
 	const pageError = $derived(form?.action === 'star' ? errors.form : undefined);
 	let scoreOpen = $state(false);
 	let infoOpen = $state(false);
+	let mobileHeader = $state(false);
 	onMount(() => {
 		const desktop = matchMedia('(min-width: 64rem)');
 		const sync = () => (infoOpen = desktop.matches);
 		sync();
 		desktop.addEventListener('change', sync);
-		return () => desktop.removeEventListener('change', sync);
+		const phone = matchMedia('(width < 40rem)');
+		const syncHeader = () => (mobileHeader = phone.matches);
+		syncHeader();
+		phone.addEventListener('change', syncHeader);
+		return () => {
+			desktop.removeEventListener('change', sync);
+			phone.removeEventListener('change', syncHeader);
+		};
 	});
 	let editor = $state<{ mode: 'move' | 'add' | 'edit'; entry?: JobUpdate } | null>(null);
 	let editorFailure = $state<{
@@ -191,8 +201,8 @@
 	);
 </script>
 
-{#snippet documentRows(documents: typeof data.documents)}
-	<ul class="divide-y">
+{#snippet documentRows(documents: typeof data.documents, continued = false)}
+	<ul class={continued ? 'divide-y border-t' : 'divide-y'}>
 		{#each documents as doc (doc.id)}
 			<li class="flex flex-wrap items-center justify-between gap-3 py-3">
 				<a class="link min-w-0 break-all" href={`/jobs/${job.id}/documents/${doc.id}`}
@@ -259,6 +269,8 @@
 			{/snippet}
 			{#snippet actions()}
 				<form
+					id="job-star-form"
+					class="max-sm:hidden"
 					method="POST"
 					action={formAction('star')}
 					use:enhance={withPending(() => async ({ result, update }) => {
@@ -278,7 +290,8 @@
 				</form>
 				<Button
 					href={'/jobs/' + job.id + '/edit?return_to=' + encodeURIComponent(data.returnTo)}
-					variant="outline"><Pencil data-icon="inline-start" />Edit</Button
+					variant="outline"
+					class="max-sm:hidden"><Pencil data-icon="inline-start" />Edit</Button
 				>
 				<Button onclick={() => openEditor('add')} variant="outline"
 					><Plus data-icon="inline-start" />Add history</Button
@@ -297,6 +310,24 @@
 						}}
 						action={formAction('deleteJob')}
 						disabled={!!editor || networkNoteOpen || unlinkOpen || !!data.personPicker || scoreOpen}
+						menuItems={mobileHeader
+							? [
+									{
+										label: job.isStarred ? 'Unstar' : 'Star',
+										icon: Star,
+										onselect: () => {
+											(
+												document.getElementById('job-star-form') as HTMLFormElement | null
+											)?.requestSubmit();
+										}
+									},
+									{
+										label: 'Edit',
+										icon: Pencil,
+										href: '/jobs/' + job.id + '/edit?return_to=' + encodeURIComponent(data.returnTo)
+									}
+								]
+							: []}
 					/>
 				{/key}
 			{/snippet}
@@ -318,11 +349,11 @@
 					Unlink {noteLossLabel}? The note saved on this link will be deleted with it.
 				</p>
 				{#if form.noteLoss.note}
-					<p
-						class="mt-2 line-clamp-3 rounded-[var(--r-group)] border border-border/70 bg-background/70 px-3 py-2 text-sm break-words whitespace-pre-wrap text-foreground"
+					<div
+						class="mt-2 min-w-0 rounded-[var(--r-group)] border border-border/70 bg-background/70 px-3 py-2 text-sm text-foreground"
 					>
-						{form.noteLoss.note}
-					</p>
+						<ExpandableText text={form.noteLoss.note} limit={180} lines={3} />
+					</div>
 				{/if}
 				<form
 					method="POST"
@@ -390,26 +421,27 @@
 							<h3 id="upcoming-heading" class="text-sm font-medium text-muted-foreground">
 								Upcoming
 							</h3>
-							<Timeline
-								onedit={(entry) => openEditor('edit', entry)}
-								entries={upcoming.slice(0, 3)}
-								scheduled
-							/>
-							{#if upcoming.length > 3}
-								<details class="content-expander" id="more-upcoming-history">
-									<summary
-										><span class="expand-label">Show more upcoming ({upcoming.length - 3})</span
-										><span class="collapse-label">Show less upcoming</span></summary
-									>
-									<div class="pt-4">
+							<div>
+								<Timeline
+									onedit={(entry) => openEditor('edit', entry)}
+									entries={upcoming.slice(0, 3)}
+									scheduled
+								/>
+								{#if upcoming.length > 3}
+									<details class="content-expander" id="more-upcoming-history">
+										<summary
+											><span class="expand-label">Show more upcoming ({upcoming.length - 3})</span
+											><span class="collapse-label">Show less upcoming</span></summary
+										>
 										<Timeline
+											class="pt-6"
 											onedit={(entry) => openEditor('edit', entry)}
 											entries={upcoming.slice(3)}
 											scheduled
 										/>
-									</div>
-								</details>
-							{/if}
+									</details>
+								{/if}
+							</div>
 						</section>
 					{/if}
 
@@ -426,22 +458,26 @@
 							{/snippet}
 						</EmptyState>
 					{:else if history.length > 0}
-						<Timeline onedit={(entry) => openEditor('edit', entry)} entries={history.slice(0, 5)} />
-						{#if history.length > 5}
-							<details class="content-expander" id="more-job-history">
-								<summary
-									><span class="expand-label">Show more history ({history.length - 5})</span><span
-										class="collapse-label">Show less history</span
-									></summary
-								>
-								<div class="pt-4">
+						<div>
+							<Timeline
+								onedit={(entry) => openEditor('edit', entry)}
+								entries={history.slice(0, 5)}
+							/>
+							{#if history.length > 5}
+								<details class="content-expander" id="more-job-history">
+									<summary
+										><span class="expand-label">Show more history ({history.length - 5})</span><span
+											class="collapse-label">Show less history</span
+										></summary
+									>
 									<Timeline
+										class="pt-6"
 										onedit={(entry) => openEditor('edit', entry)}
 										entries={history.slice(5)}
 									/>
-								</div>
-							</details>
-						{/if}
+								</details>
+							{/if}
+						</div>
 					{/if}
 				</SectionCard>
 
@@ -460,17 +496,19 @@
 							>{data.documentsError}</Notice
 						>{/if}
 					{#if data.documents.length}
-						{@render documentRows(data.documents.slice(0, 3))}
-						{#if data.documents.length > 3}
-							<details class="content-expander" id="more-job-documents">
-								<summary
-									><span class="expand-label"
-										>Show more documents ({data.documents.length - 3})</span
-									><span class="collapse-label">Show less documents</span></summary
-								>
-								{@render documentRows(data.documents.slice(3))}
-							</details>
-						{/if}
+						<div>
+							{@render documentRows(data.documents.slice(0, 3))}
+							{#if data.documents.length > 3}
+								<details class="content-expander" id="more-job-documents">
+									<summary
+										><span class="expand-label"
+											>Show more documents ({data.documents.length - 3})</span
+										><span class="collapse-label">Show less documents</span></summary
+									>
+									{@render documentRows(data.documents.slice(3), true)}
+								</details>
+							{/if}
+						</div>
 						{#if data.documentCount > data.documents.length}<p
 								class="text-sm text-muted-foreground"
 							>
@@ -520,22 +558,13 @@
 							subtitle={[person.role, person.organization].filter(Boolean).join(' · ')}
 							note={person.job_link.notes}
 						>
-							{#snippet actions()}
-								<Button
-									variant="ghost"
-									size="sm"
-									onclick={() => {
-										notePersonId = person.id;
-										notePersonName = person.name;
-										networkNote = person.job_link.notes ?? '';
-										networkNoteOpen = true;
-									}}><Pencil data-icon="inline-start" />Edit link note</Button
-								>
+							{#snippet headerAction()}
 								<form
 									id={`unlink-person-${person.id}`}
 									method="POST"
 									action={formAction('networkUnlink')}
 									use:enhance={enhanceNetwork}
+									hidden
 								>
 									<input
 										type="hidden"
@@ -545,21 +574,53 @@
 											type="hidden"
 											name="confirm_note_loss"
 											value="1"
-										/>{/if}<Button
-										type="submit"
-										size="sm"
-										variant="ghost"
-										aria-label={`Unlink ${person.name}`}
-										onclick={(event) => {
-											const savedNote = person.job_link.notes?.trim();
-											if (savedNote) {
-												event.preventDefault();
-												unlinkPerson = { id: person.id, name: person.name, note: savedNote };
-												unlinkOpen = true;
-											}
-										}}>Unlink</Button
-									>
+										/>{/if}
 								</form>
+								<noscript>
+									<form method="POST" action={formAction('networkUnlink')}>
+										<input type="hidden" name="network_id" value={person.id} />
+										<Button
+											type="submit"
+											size="sm"
+											variant="ghost"
+											aria-label={`Unlink ${person.name}`}>Unlink</Button
+										>
+									</form>
+								</noscript>
+								<ActionMenu
+									label={`More actions for ${person.name}`}
+									items={[
+										{
+											label: 'Edit link note',
+											icon: Pencil,
+											onselect: () => {
+												notePersonId = person.id;
+												notePersonName = person.name;
+												networkNote = person.job_link.notes ?? '';
+												networkNoteOpen = true;
+											}
+										},
+										{
+											label: 'Unlink',
+											icon: UnlinkIcon,
+											destructive: true,
+											separated: true,
+											onselect: () => {
+												const savedNote = person.job_link.notes?.trim();
+												if (savedNote) {
+													unlinkPerson = { id: person.id, name: person.name, note: savedNote };
+													unlinkOpen = true;
+												} else {
+													(
+														document.getElementById(
+															`unlink-person-${person.id}`
+														) as HTMLFormElement | null
+													)?.requestSubmit();
+												}
+											}
+										}
+									]}
+								/>
 							{/snippet}
 						</LinkedItem>
 					{/each}
@@ -652,10 +713,10 @@
 	destructive
 >
 	{#if unlinkPerson?.note}
-		<p
-			class="line-clamp-3 rounded-[var(--r-group)] border bg-muted/40 px-3 py-2 text-sm break-words whitespace-pre-wrap text-foreground"
+		<div
+			class="min-w-0 rounded-[var(--r-group)] border bg-muted/40 px-3 py-2 text-sm text-foreground"
 		>
-			{unlinkPerson.note}
-		</p>
+			<ExpandableText text={unlinkPerson.note} limit={180} lines={3} />
+		</div>
 	{/if}
 </ConfirmDialog>
