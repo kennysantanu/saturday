@@ -155,6 +155,39 @@ test('page-specific Recent buttons precede Add actions without tabs and preserve
 			});
 			assert(header, `Header fits at ${width}px with Extensions enabled`);
 		}
+		await page.setViewport({ width: 390, height: 844 });
+		await page.goto(base + '/', { waitUntil: 'networkidle0' });
+		const tabBar = await page.$eval('.tab-bar', (el) => {
+			const items = [...el.children].filter((item) => item.getBoundingClientRect().width > 0);
+			return {
+				labels: items.map((item) => item.textContent?.trim()),
+				noOverflow: el.scrollWidth <= el.clientWidth + 1,
+				pageNoOverflow: document.documentElement.scrollWidth <= innerWidth + 1
+			};
+		});
+		assert.deepEqual(tabBar.labels, ['Dashboard', 'Jobs', 'Network', 'Documents', 'More']);
+		assert.equal(tabBar.noOverflow, true);
+		assert.equal(tabBar.pageNoOverflow, true);
+		await page.locator('button[aria-label="More"]').click();
+		await page.waitForSelector('.tab-more-popover .tab-more-link');
+		assert.deepEqual(
+			await page.$$eval('.tab-more-popover .tab-more-link', (links) =>
+				links.map((link) => link.textContent?.trim())
+			),
+			['Extensions', 'Settings']
+		);
+		await page.locator('.tab-more-link[href="/extensions"]').click();
+		await page.waitForFunction(() => location.pathname === '/extensions');
+		await page.waitForSelector('.tab-more-popover', { hidden: true });
+		assert.equal(
+			await page.$eval('button[aria-label="More"]', (el) => el.getAttribute('aria-current')),
+			'page'
+		);
+		assert.equal(
+			await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+			true
+		);
+		await page.setViewport({ width: 1280, height: 960 });
 		await page.goto(base + `/jobs/${a.id}`, { waitUntil: 'networkidle0' });
 		// Changing detail query parameters does not count as a fresh record view.
 		const lastView = timestamp();

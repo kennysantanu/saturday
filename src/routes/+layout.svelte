@@ -19,6 +19,8 @@
 	import Folder from '@lucide/svelte/icons/folder';
 	import Puzzle from '@lucide/svelte/icons/puzzle';
 	import Settings from '@lucide/svelte/icons/settings';
+	import Ellipsis from '@lucide/svelte/icons/ellipsis';
+	import { Popover } from 'bits-ui';
 
 	let { children, data } = $props();
 	onMount(initializeTheme);
@@ -35,6 +37,10 @@
 		{ href: '/settings', label: 'Settings', icon: Settings }
 	]);
 
+	const mobileLinks = $derived(links.length > 5 ? links.slice(0, 4) : links);
+	const mobileOverflowLinks = $derived(links.length > 5 ? links.slice(4) : []);
+	let moreOpen = $state(false);
+
 	function isCurrent(href: string) {
 		const path = page.url.pathname;
 		if (href === '/documents' && path === '/profile') return true;
@@ -44,6 +50,7 @@
 	// Pages confirm a save by redirecting with ?saved=<key>. Show it once as a toast, then
 	// remove the parameter so a reload does not repeat it.
 	afterNavigate((navigation) => {
+		moreOpen = false;
 		const url = navigation.to?.url ?? page.url;
 		if (
 			data.navigationSettings?.enabled &&
@@ -160,12 +167,58 @@
 		aria-label="Primary"
 		class="tab-bar glass-surface"
 	>
-		{#each links as link (link.href)}
+		{#each mobileLinks as link (link.href)}
 			<a href={link.href} aria-current={isCurrent(link.href) ? 'page' : undefined} class="tab-item">
 				<link.icon class="size-5" />
 				<span>{link.label}</span>
 			</a>
 		{/each}
+		{#if mobileOverflowLinks.length}
+			<Popover.Root bind:open={moreOpen}>
+				<Popover.Trigger>
+					{#snippet child({ props })}
+						<button
+							{...props}
+							type="button"
+							class="tab-item"
+							aria-label="More"
+							aria-current={mobileOverflowLinks.some((link) => isCurrent(link.href))
+								? 'page'
+								: undefined}
+						>
+							<Ellipsis class="size-5" aria-hidden="true" />
+							<span>More</span>
+						</button>
+					{/snippet}
+				</Popover.Trigger>
+				<Popover.Portal>
+					<Popover.Content
+						side="top"
+						align="center"
+						sideOffset={12}
+						collisionPadding={16}
+						class="tab-more-popover"
+						aria-label="More destinations"
+					>
+						<ul class="tab-more-list">
+							{#each mobileOverflowLinks as link (link.href)}
+								<li>
+									<a
+										href={link.href}
+										aria-current={isCurrent(link.href) ? 'page' : undefined}
+										class="tab-more-link"
+										onclick={() => (moreOpen = false)}
+									>
+										<link.icon class="size-5" aria-hidden="true" />
+										<span>{link.label}</span>
+									</a>
+								</li>
+							{/each}
+						</ul>
+					</Popover.Content>
+				</Popover.Portal>
+			</Popover.Root>
+		{/if}
 	</nav>{/if}
 
 <Toast />
