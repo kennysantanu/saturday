@@ -402,7 +402,7 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			await target.locator('[role="menuitem"]::-p-text(Unlink)').click();
 		};
 
-		// 1. Job detail page: unlink person WITH note -> dialog appears, Cancel preserves link and note.
+		// 1. Job detail page: unlink person WITH note -> dialog appears, Escape and Cancel restore focus and preserve link/note.
 		await page.goto(`${base}/jobs/${jobA.id}`, { waitUntil: 'networkidle0' });
 		await unlinkViaMenu(page, 'Dana Referrer');
 		await page.waitForSelector('[role="dialog"]');
@@ -416,8 +416,21 @@ test('unlinking a job-person link confirms when a relationship note would be los
 		assert(jobDialogText.includes('Met at PMI chapter, referred by Dana'));
 		assert.doesNotMatch(jobDialogText, /Staff Architect/);
 
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Dana Referrer'
+		);
+
+		await unlinkViaMenu(page, 'Dana Referrer');
+		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Dana Referrer'
+		);
 		await page.reload({ waitUntil: 'networkidle0' });
 		assert.equal(
 			networks.jobLinkNote({ job_id: jobA.id, network_id: personWithNote.id }).note,
@@ -467,7 +480,7 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			false
 		);
 
-		// 4. Person detail page: unlink job WITH note -> Cancel keeps it, Confirm removes it.
+		// 4. Person detail page: unlink job WITH note -> Escape and Cancel restore focus and keep it, Confirm removes it.
 		await page.goto(`${base}/networks/${personWithNote.id}`, { waitUntil: 'networkidle0' });
 		await unlinkViaMenu(page, 'Staff Architect');
 		await page.waitForSelector('[role="dialog"]');
@@ -479,8 +492,20 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			)
 		);
 		assert(personDialogText.includes('Second job note'));
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Staff Architect'
+		);
+		await unlinkViaMenu(page, 'Staff Architect');
+		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Staff Architect'
+		);
 		await page.reload({ waitUntil: 'networkidle0' });
 		assert.equal(
 			networks.jobLinkNote({ job_id: jobB.id, network_id: personWithNote.id }).note,

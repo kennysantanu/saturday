@@ -19,7 +19,7 @@ Use `rounded-[var(--r-group)]` and the other tokens, not Tailwind's numbered/nam
 
 Navigation contains Dashboard, Jobs, Network, Documents, and Settings. Extensions appears before Settings only when enabled. Profile belongs under Documents, with no separate top-level tab. Keep icons and visible labels consistent across sizes.
 
-At 48rem and wider, navigation is in a sticky top bar with a blurred scroll edge. The top bar is an inline-size container: below 64rem of internal width, links stack icons above labels to keep five or six destinations clear of the brand; wider bars use icons beside labels. Below 48rem, use the floating bottom tab bar; the brand row is non-sticky. The tab bar scrolls horizontally when necessary. Preserve content padding and safe-area clearance. Hover fills belong inside `@media (hover: hover)`.
+At 48rem and wider, navigation is in a sticky top bar with a blurred scroll edge. The top bar is an inline-size container: below 64rem of internal width, links stack icons above labels to keep five or six destinations clear of the brand; wider bars use icons beside labels. Below 48rem, use the floating five-slot bottom tab bar; the brand row is non-sticky. When Extensions adds a sixth destination, the fifth slot becomes a More button that opens a popover for Extensions and Settings; without JavaScript, More is hidden and the tab bar falls back to a horizontally scrollable row of all links. Preserve content padding and safe-area clearance. Hover fills belong inside `@media (hover: hover)`.
 
 ## Building a new page or feature
 

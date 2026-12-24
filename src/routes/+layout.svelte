@@ -126,6 +126,16 @@
 <svelte:head>
 	<link rel="icon" href={favicon} />
 	<title>Saturday</title>
+	<noscript
+		><style>
+			.tab-more-trigger {
+				display: none !important;
+			}
+			.tab-bar-noscript {
+				display: contents;
+			}
+		</style></noscript
+	>
 </svelte:head>
 
 <a
@@ -180,7 +190,7 @@
 						<button
 							{...props}
 							type="button"
-							class="tab-item"
+							class="tab-item tab-more-trigger"
 							aria-label="More"
 							aria-current={mobileOverflowLinks.some((link) => isCurrent(link.href))
 								? 'page'
@@ -218,6 +228,18 @@
 					</Popover.Content>
 				</Popover.Portal>
 			</Popover.Root>
+			<noscript class="tab-bar-noscript">
+				{#each mobileOverflowLinks as link (link.href)}
+					<a
+						href={link.href}
+						aria-current={isCurrent(link.href) ? 'page' : undefined}
+						class="tab-item"
+					>
+						<link.icon class="size-5" />
+						<span>{link.label}</span>
+					</a>
+				{/each}
+			</noscript>
 		{/if}
 	</nav>{/if}
 

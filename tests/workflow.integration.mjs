@@ -898,10 +898,124 @@ test('production stage/history actions, result round trips and read-only overvie
 		}
 		const native = await browser.newPage();
 		await native.setJavaScriptEnabled(false);
-		await native.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`);
+		await native.setViewport({ width: 390, height: 844 });
+		await native.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`, {
+			waitUntil: 'networkidle0'
+		});
+		const noJsPhoneHeader = await native.evaluate((jobId) => {
+			const star = document.querySelector('#job-star-form button');
+			const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+			return {
+				starVisible: Boolean(star?.checkVisibility()),
+				editVisible: Boolean(edit?.checkVisibility()),
+				noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1
+			};
+		}, job.id);
+		assert.equal(noJsPhoneHeader.starVisible, true, JSON.stringify(noJsPhoneHeader));
+		assert.equal(noJsPhoneHeader.editVisible, true, JSON.stringify(noJsPhoneHeader));
+		assert.equal(noJsPhoneHeader.noOverflow, true, JSON.stringify(noJsPhoneHeader));
+		const beforeNoJsStar = getJob(job.id).isStarred;
 		await Promise.all([native.waitForNavigation(), native.click('form[action^="?/star"] button')]);
 		assert.equal(new URL(native.url()).searchParams.get('return_to'), dashboardReturn);
+		assert.equal(getJob(job.id).isStarred, !beforeNoJsStar);
 		await native.close();
+
+		// Desktop header keeps Star and Edit visible while Job actions holds only Delete job.
+		await page.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`, {
+			waitUntil: 'networkidle0'
+		});
+		const desktopHeader = await page.evaluate((jobId) => {
+			const star = document.querySelector('#job-star-form button');
+			const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+			return {
+				starVisible: Boolean(star?.checkVisibility()),
+				editVisible: Boolean(edit?.checkVisibility())
+			};
+		}, job.id);
+		assert.equal(desktopHeader.starVisible, true, JSON.stringify(desktopHeader));
+		assert.equal(desktopHeader.editVisible, true, JSON.stringify(desktopHeader));
+		await clickWhenReady(page, 'button[aria-label="Job actions"]', {
+			label: 'Desktop Job actions trigger'
+		});
+		await page.waitForSelector('[role="menuitem"]');
+		assert.deepEqual(
+			await page.$$eval('[role="menuitem"]', (els) => els.map((el) => el.textContent?.trim())),
+			['Delete job']
+		);
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="menuitem"]', { hidden: true });
+
+		// Phone JS header folds Star/Unstar and Edit into Job actions with >=44px coarse-pointer items.
+		const phoneHeader = await browser.newPage();
+		phoneHeader.on('pageerror', (e) => errors.push(e.message));
+		await phoneHeader.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+		await phoneHeader.goto(
+			base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`,
+			{ waitUntil: 'networkidle0' }
+		);
+		await waitForPage(
+			phoneHeader,
+			'compact phone header to hide Star and Edit buttons',
+			(jobId) => {
+				const star = document.querySelector('#job-star-form button');
+				const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+				return !star?.checkVisibility() && !edit?.checkVisibility();
+			},
+			[job.id]
+		);
+		assert.equal(
+			await phoneHeader.evaluate(() => matchMedia('(pointer: coarse)').matches),
+			true,
+			'Expected touch/mobile viewport emulation to match pointer: coarse'
+		);
+		const beforeMenuStar = getJob(job.id).isStarred;
+		const expectedStarLabel = beforeMenuStar ? 'Unstar' : 'Star';
+		await clickWhenReady(phoneHeader, 'button[aria-label="Job actions"]', {
+			label: 'Phone Job actions trigger'
+		});
+		await phoneHeader.waitForSelector('[role="menuitem"]');
+		const phoneMenuItems = await phoneHeader.$$eval('[role="menuitem"]', (els) =>
+			els.map((el) => ({
+				text: el.textContent?.trim() ?? '',
+				height: el.getBoundingClientRect().height
+			}))
+		);
+		assert.deepEqual(
+			phoneMenuItems.map((item) => item.text),
+			[expectedStarLabel, 'Edit', 'Delete job'],
+			JSON.stringify(phoneMenuItems)
+		);
+		assert(
+			phoneMenuItems.every((item) => item.height >= 44),
+			`Expected coarse-pointer action-menu items >= 44px: ${JSON.stringify(phoneMenuItems)}`
+		);
+		await clickWhenReady(phoneHeader, `[role="menuitem"]::-p-text(${expectedStarLabel})`, {
+			label: `Phone Job actions ${expectedStarLabel} menu item`
+		});
+		await waitForPage(
+			phoneHeader,
+			`hidden star form aria-pressed=${!beforeMenuStar}`,
+			(value) =>
+				document.querySelector('#job-star-form button')?.getAttribute('aria-pressed') ===
+				String(value),
+			[!beforeMenuStar]
+		);
+		await phoneHeader.waitForNetworkIdle({ idleTime: 300, timeout: 15000 });
+		assert.equal(getJob(job.id).isStarred, !beforeMenuStar);
+		assert.equal(new URL(phoneHeader.url()).searchParams.get('return_to'), dashboardReturn);
+		await clickWhenReady(phoneHeader, 'button[aria-label="Job actions"]', {
+			label: 'Phone Job actions trigger after star toggle'
+		});
+		await phoneHeader.waitForSelector('[role="menuitem"]');
+		assert.deepEqual(
+			await phoneHeader.$$eval('[role="menuitem"]', (els) =>
+				els.map((el) => el.textContent?.trim())
+			),
+			[!beforeMenuStar ? 'Unstar' : 'Star', 'Edit', 'Delete job']
+		);
+		await phoneHeader.keyboard.press('Escape');
+		await phoneHeader.waitForSelector('[role="menuitem"]', { hidden: true });
+		await phoneHeader.close();
 
 		const person = createNetwork({ name: 'Draft protection contact', organization: 'Return QA' });
 		linkJobNetwork({ job_id: job.id, network_id: person.id, notes: 'Saved relationship' });
@@ -1200,7 +1314,7 @@ test('production stage/history actions, result round trips and read-only overvie
 			assert(layout.note.top >= layout.header.bottom - 1, JSON.stringify(layout));
 			assert(layout.btn.bottom <= layout.note.top + 2, JSON.stringify(layout));
 			if (mobile) {
-				assert(layout.btn.width >= 36 && layout.btn.height >= 36, JSON.stringify(layout));
+				assert(layout.btn.width >= 44 && layout.btn.height >= 44, JSON.stringify(layout));
 				assert(
 					Math.abs(
 						layout.icon.left + layout.icon.width / 2 - (layout.btn.left + layout.btn.width / 2)

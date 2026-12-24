@@ -68,6 +68,8 @@
 		company?: string | null;
 		note?: string | null;
 	} | null>(null);
+	const unlinkTriggers = new Map<string, HTMLButtonElement | null>();
+	let unlinkTrigger = $state<HTMLButtonElement | null>(null);
 	function formatJobLabel(job: {
 		id: number | string;
 		title?: string | null;
@@ -335,6 +337,13 @@
 						</form>
 					</noscript>
 					<ActionMenu
+						bind:ref={
+							() => unlinkTriggers.get(String(job.id)) ?? null,
+							(el) => {
+								if (el) unlinkTriggers.set(String(job.id), el);
+								else unlinkTriggers.delete(String(job.id));
+							}
+						}
 						label={`More actions for ${job.job_title}`}
 						items={[
 							{
@@ -355,6 +364,7 @@
 								onselect: () => {
 									const savedNote = job.job_link.notes?.trim();
 									if (savedNote) {
+										unlinkTrigger = unlinkTriggers.get(String(job.id)) ?? null;
 										unlinkJob = {
 											id: job.id,
 											title: job.job_title,
@@ -560,6 +570,9 @@
 	confirmLabel="Unlink"
 	formId={unlinkJob ? `unlink-job-${unlinkJob.id}` : 'unlink-job'}
 	destructive
+	returnFocus={() => {
+		if (unlinkTrigger?.isConnected) unlinkTrigger.focus();
+	}}
 >
 	{#if unlinkJob?.note}
 		<div

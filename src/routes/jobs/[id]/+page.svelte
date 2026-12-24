@@ -127,6 +127,8 @@
 		name: string;
 		note?: string | null;
 	} | null>(null);
+	const unlinkTriggers = new Map<string, HTMLButtonElement | null>();
+	let unlinkTrigger = $state<HTMLButtonElement | null>(null);
 	function formatPersonLabel(person: { id: number | string; name?: string | null }) {
 		return person.name ? `${person.name} (#${person.id})` : `person #${person.id}`;
 	}
@@ -270,7 +272,7 @@
 			{#snippet actions()}
 				<form
 					id="job-star-form"
-					class="max-sm:hidden"
+					class={mobileHeader ? 'hidden' : undefined}
 					method="POST"
 					action={formAction('star')}
 					use:enhance={withPending(() => async ({ result, update }) => {
@@ -291,7 +293,8 @@
 				<Button
 					href={'/jobs/' + job.id + '/edit?return_to=' + encodeURIComponent(data.returnTo)}
 					variant="outline"
-					class="max-sm:hidden"><Pencil data-icon="inline-start" />Edit</Button
+					class={mobileHeader ? 'hidden' : undefined}
+					><Pencil data-icon="inline-start" />Edit</Button
 				>
 				<Button onclick={() => openEditor('add')} variant="outline"
 					><Plus data-icon="inline-start" />Add history</Button
@@ -588,6 +591,13 @@
 									</form>
 								</noscript>
 								<ActionMenu
+									bind:ref={
+										() => unlinkTriggers.get(String(person.id)) ?? null,
+										(el) => {
+											if (el) unlinkTriggers.set(String(person.id), el);
+											else unlinkTriggers.delete(String(person.id));
+										}
+									}
 									label={`More actions for ${person.name}`}
 									items={[
 										{
@@ -608,6 +618,7 @@
 											onselect: () => {
 												const savedNote = person.job_link.notes?.trim();
 												if (savedNote) {
+													unlinkTrigger = unlinkTriggers.get(String(person.id)) ?? null;
 													unlinkPerson = { id: person.id, name: person.name, note: savedNote };
 													unlinkOpen = true;
 												} else {
@@ -711,6 +722,9 @@
 	confirmLabel="Unlink"
 	formId={unlinkPerson ? `unlink-person-${unlinkPerson.id}` : 'unlink-person'}
 	destructive
+	returnFocus={() => {
+		if (unlinkTrigger?.isConnected) unlinkTrigger.focus();
+	}}
 >
 	{#if unlinkPerson?.note}
 		<div

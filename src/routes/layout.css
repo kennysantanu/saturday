@@ -1869,8 +1869,7 @@ html {
 @media (pointer: coarse) {
 	[data-slot='button'],
 	summary,
-	button,
-	.action-menu-item {
+	button {
 		min-height: 44px;
 	}
 	[data-slot='button'] {
@@ -1892,6 +1891,18 @@ html {
 	}
 	.tab-item {
 		font-size: 0.625rem;
+	}
+}
+
+/* No-JS fallback when Extensions adds a sixth destination: keep a scrollable row instead of the JS popover. */
+@media (width < 48rem) {
+	.tab-bar:has(.tab-bar-noscript a) {
+		display: flex;
+		overflow-x: auto;
+		justify-content: flex-start;
+	}
+	.tab-bar:has(.tab-bar-noscript a) .tab-item {
+		flex: 1 0 64px;
 	}
 }
 
@@ -1994,6 +2005,11 @@ html {
 	width: 1rem;
 	height: 1rem;
 	flex-shrink: 0;
+}
+@media (pointer: coarse) {
+	.action-menu-item {
+		min-height: 44px;
+	}
 }
 /* A submit button shows a small spinner while its form is being sent. */
 form[aria-busy='true'] [data-slot='button'][type='submit'],
