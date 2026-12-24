@@ -4,7 +4,7 @@
 	import { enhance } from '$app/forms';
 	import { focusFirstError, withPending } from '$lib/forms';
 	import Trash2 from '@lucide/svelte/icons/trash-2';
-	import ActionMenu from './action-menu.svelte';
+	import ActionMenu, { type MenuItem } from './action-menu.svelte';
 	import ConfirmDialog from './confirm-dialog.svelte';
 	import Notice from './notice.svelte';
 	let {
@@ -14,7 +14,8 @@
 		name,
 		counts,
 		action,
-		disabled = false
+		disabled = false,
+		menuItems = []
 	}: {
 		kind: 'job' | 'person';
 		id: number;
@@ -23,6 +24,7 @@
 		counts: { history: number; relationships: number; documents?: number | null };
 		action: string;
 		disabled?: boolean;
+		menuItems?: MenuItem[];
 	} = $props();
 	let open = $state(false),
 		pending = $state(false),
@@ -58,6 +60,7 @@
 	label={`${kind === 'job' ? 'Job' : 'Person'} actions`}
 	{disabled}
 	items={[
+		...menuItems,
 		{
 			label,
 			icon: Trash2,

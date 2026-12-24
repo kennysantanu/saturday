@@ -336,6 +336,43 @@ p {
 .tab-bar {
 	display: none;
 }
+.tab-more-popover {
+	z-index: 60;
+	min-width: 176px;
+	padding: 6px;
+	border: 1px solid var(--border);
+	border-radius: var(--r-group);
+	background: var(--popover);
+	color: var(--popover-foreground);
+	box-shadow: var(--glass-shadow);
+}
+.tab-more-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.tab-more-link {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-height: 44px;
+	padding: 0 12px;
+	border-radius: var(--r-control);
+	color: var(--foreground);
+	font-size: 0.875rem;
+	font-weight: 500;
+}
+.tab-more-link[aria-current='page'] {
+	background: var(--selection);
+}
+.tab-more-link[aria-current='page'] svg {
+	color: var(--primary);
+}
+@media (hover: hover) {
+	.tab-more-link:hover {
+		background: var(--hover-fill);
+	}
+}
 .tab-item {
 	display: flex;
 	flex-direction: column;
@@ -542,8 +579,17 @@ p {
 #job-information[open] > summary > svg {
 	rotate: 180deg;
 }
+.content-expander,
+.expandable-text {
+	display: flex;
+	flex-direction: column;
+}
+.expandable-text {
+	white-space: normal;
+}
 .content-expander > summary,
 .expandable-text > summary {
+	order: 1;
 	cursor: pointer;
 	list-style: none;
 	border-radius: 4px;
@@ -561,6 +607,9 @@ p {
 	font-size: 0.875rem;
 	font-weight: 550;
 }
+.content-expander > summary {
+	margin-top: 0.75rem;
+}
 .expandable-text .expand-label,
 .expandable-text .collapse-label {
 	display: block;
@@ -572,6 +621,9 @@ details[open] > summary > .expand-label,
 }
 details[open] > summary > .collapse-label {
 	display: inline;
+}
+.expandable-text[open] > summary > .collapse-label {
+	display: block;
 }
 .expandable-text:not([open]) .collapse-label {
 	display: none;
@@ -821,6 +873,14 @@ details[open] > summary > .collapse-label {
 	background: transparent;
 }
 /* Match the 48rem dialog-sheet breakpoint for action layout. */
+@media (width < 48rem) {
+	[data-slot='dialog-footer'].dialog-edit-actions {
+		flex-direction: column;
+	}
+	.dialog-edit-actions > [data-variant='destructive'] {
+		margin-bottom: 12px;
+	}
+}
 @media (width >= 48rem) {
 	.dialog-edit-actions > [data-variant='destructive'] {
 		margin-right: auto;
@@ -941,11 +1001,22 @@ details[open] > summary > .collapse-label {
 	place-items: center;
 	padding-inline: 4px 12px;
 }
+.attention-expander > summary {
+	margin-top: 0;
+	padding: 0 16px;
+	border-radius: 0;
+}
+.attention-expander[open] > summary {
+	border-top: 1px solid var(--border);
+}
 @media (width >= 40rem) {
 	.attention-link {
 		grid-template-columns: 36px minmax(0, 1fr) auto;
 		grid-template-areas: 'mark text when';
 		gap: 12px;
+		padding-inline: 20px;
+	}
+	.attention-expander > summary {
 		padding-inline: 20px;
 	}
 	.attention-when {
@@ -960,11 +1031,13 @@ details[open] > summary > .collapse-label {
 	}
 }
 @media (hover: hover) {
-	.attention-link:hover {
+	.attention-link:hover,
+	.attention-expander > summary:hover {
 		background: var(--muted);
 	}
 }
-.attention-link:focus-visible {
+.attention-link:focus-visible,
+.attention-expander > summary:focus-visible {
 	outline-offset: -4px;
 	border-radius: var(--r-group);
 }
@@ -976,21 +1049,28 @@ details[open] > summary > .collapse-label {
 .attention-summary a {
 	display: inline-flex;
 	align-items: center;
-	gap: 8px;
+	gap: 6px;
 	min-height: 44px;
-	padding: 0 16px;
-	border: 1px solid var(--border);
-	border-radius: var(--r-control);
-	background: var(--card);
+	padding: 0 4px;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	color: var(--primary);
 	font-size: 0.875rem;
+	text-decoration: underline;
+	text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+	text-underline-offset: 3px;
 }
 .attention-summary a[data-tone='overdue'] {
-	border-color: color-mix(in srgb, var(--destructive) 40%, var(--border));
-	background: color-mix(in srgb, var(--destructive) 10%, var(--card));
+	color: var(--destructive);
 }
 @media (hover: hover) {
 	.attention-summary a:hover {
-		background: var(--muted);
+		color: var(--foreground);
+		text-decoration-thickness: 2px;
+	}
+	.attention-summary a[data-tone='overdue']:hover {
+		color: var(--destructive);
 	}
 }
 .group-title {
@@ -1782,7 +1862,6 @@ html {
 	[data-slot='dialog-content'][data-state='closed'] {
 		animation: sheet-out 160ms ease-in forwards;
 	}
-	[data-slot='button'].h-7,
 	summary {
 		min-height: 36px;
 	}
@@ -1790,9 +1869,11 @@ html {
 @media (pointer: coarse) {
 	[data-slot='button'],
 	summary,
-	button,
-	.action-menu-item {
+	button {
 		min-height: 44px;
+	}
+	[data-slot='button'] {
+		min-width: 44px;
 	}
 	[data-slot='dialog-close'] {
 		min-width: 44px;
@@ -1810,6 +1891,18 @@ html {
 	}
 	.tab-item {
 		font-size: 0.625rem;
+	}
+}
+
+/* No-JS fallback when Extensions adds a sixth destination: keep a scrollable row instead of the JS popover. */
+@media (width < 48rem) {
+	.tab-bar:has(.tab-bar-noscript a) {
+		display: flex;
+		overflow-x: auto;
+		justify-content: flex-start;
+	}
+	.tab-bar:has(.tab-bar-noscript a) .tab-item {
+		flex: 1 0 64px;
 	}
 }
 
@@ -1912,6 +2005,11 @@ html {
 	width: 1rem;
 	height: 1rem;
 	flex-shrink: 0;
+}
+@media (pointer: coarse) {
+	.action-menu-item {
+		min-height: 44px;
+	}
 }
 /* A submit button shows a small spinner while its form is being sent. */
 form[aria-busy='true'] [data-slot='button'][type='submit'],
@@ -2191,18 +2289,6 @@ form[aria-busy='true'] [data-slot='button'][type='submit']::after,
 	.job-filters a[aria-current='page'] {
 		outline: 2px solid Highlight;
 		outline-offset: -3px;
-	}
-}
-
-/* The optional Extensions destination keeps readable touch targets on narrow screens. */
-@media (max-width: 47.999rem) {
-	.tab-bar:has(a[href='/extensions']) {
-		display: flex;
-		overflow-x: auto;
-		justify-content: flex-start;
-	}
-	.tab-bar:has(a[href='/extensions']) .tab-item {
-		flex: 0 0 64px;
 	}
 }
 

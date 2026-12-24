@@ -155,6 +155,104 @@ test('page-specific Recent buttons precede Add actions without tabs and preserve
 			});
 			assert(header, `Header fits at ${width}px with Extensions enabled`);
 		}
+		await page.setViewport({ width: 390, height: 844 });
+		await page.goto(base + '/', { waitUntil: 'networkidle0' });
+		const tabBar = await page.$eval('.tab-bar', (el) => {
+			const items = [...el.children].filter((item) => item.getBoundingClientRect().width > 0);
+			return {
+				labels: items.map((item) => item.textContent?.trim()),
+				noOverflow: el.scrollWidth <= el.clientWidth + 1,
+				pageNoOverflow: document.documentElement.scrollWidth <= innerWidth + 1
+			};
+		});
+		assert.deepEqual(tabBar.labels, ['Dashboard', 'Jobs', 'Network', 'Documents', 'More']);
+		assert.equal(tabBar.noOverflow, true);
+		assert.equal(tabBar.pageNoOverflow, true);
+		await page.locator('button[aria-label="More"]').click();
+		await page.waitForSelector('.tab-more-popover .tab-more-link');
+		assert.deepEqual(
+			await page.$$eval('.tab-more-popover .tab-more-link', (links) =>
+				links.map((link) => link.textContent?.trim())
+			),
+			['Extensions', 'Settings']
+		);
+		await page.locator('.tab-more-link[href="/extensions"]').click();
+		await page.waitForFunction(
+			() =>
+				location.pathname === '/extensions' &&
+				document.querySelector('button[aria-label="More"]')?.getAttribute('aria-current') === 'page'
+		);
+		await page.waitForSelector('.tab-more-popover', { hidden: true });
+		assert.equal(
+			await page.$eval('button[aria-label="More"]', (el) => el.getAttribute('aria-current')),
+			'page'
+		);
+		assert.equal(
+			await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+			true
+		);
+		// Without JavaScript at phone width, More is hidden and Extensions/Settings are visible tab links.
+		const plainPhone = await browser.newPage();
+		await plainPhone.setJavaScriptEnabled(false);
+		await plainPhone.setViewport({ width: 390, height: 844 });
+		await plainPhone.goto(base + '/', { waitUntil: 'networkidle0' });
+		const noJsTabBar = await plainPhone.$eval('.tab-bar', (el) => {
+			const more = el.querySelector('button[aria-label="More"]');
+			const links = [...el.querySelectorAll('a.tab-item')];
+			const extensions = el.querySelector('a.tab-item[href="/extensions"]');
+			const settings = el.querySelector('a.tab-item[href="/settings"]');
+			return {
+				moreVisible: more ? more.checkVisibility() : false,
+				hrefs: links.map((a) => a.getAttribute('href')),
+				extensionsVisible: extensions ? extensions.checkVisibility() : false,
+				settingsVisible: settings ? settings.checkVisibility() : false,
+				extensionsHeight: extensions?.getBoundingClientRect().height ?? 0,
+				settingsHeight: settings?.getBoundingClientRect().height ?? 0,
+				pageNoOverflow: document.documentElement.scrollWidth <= innerWidth + 1
+			};
+		});
+		assert.equal(noJsTabBar.moreVisible, false, JSON.stringify(noJsTabBar));
+		assert.deepEqual(noJsTabBar.hrefs, [
+			'/',
+			'/jobs',
+			'/networks',
+			'/documents',
+			'/extensions',
+			'/settings'
+		]);
+		assert.equal(noJsTabBar.extensionsVisible, true, JSON.stringify(noJsTabBar));
+		assert.equal(noJsTabBar.settingsVisible, true, JSON.stringify(noJsTabBar));
+		assert(noJsTabBar.extensionsHeight >= 44, JSON.stringify(noJsTabBar));
+		assert(noJsTabBar.settingsHeight >= 44, JSON.stringify(noJsTabBar));
+		assert.equal(noJsTabBar.pageNoOverflow, true, JSON.stringify(noJsTabBar));
+		await Promise.all([
+			plainPhone.waitForNavigation({ waitUntil: 'networkidle0' }),
+			plainPhone.click('.tab-bar a[href="/extensions"]')
+		]);
+		assert.equal(new URL(plainPhone.url()).pathname, '/extensions');
+		assert.equal(
+			await plainPhone.$eval('.tab-bar a[href="/extensions"]', (el) =>
+				el.getAttribute('aria-current')
+			),
+			'page'
+		);
+		await Promise.all([
+			plainPhone.waitForNavigation({ waitUntil: 'networkidle0' }),
+			plainPhone.click('.tab-bar a[href="/settings"]')
+		]);
+		assert.equal(new URL(plainPhone.url()).pathname, '/settings');
+		assert.equal(
+			await plainPhone.$eval('.tab-bar a[href="/settings"]', (el) =>
+				el.getAttribute('aria-current')
+			),
+			'page'
+		);
+		assert.equal(
+			await plainPhone.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+			true
+		);
+		await plainPhone.close();
+		await page.setViewport({ width: 1280, height: 960 });
 		await page.goto(base + `/jobs/${a.id}`, { waitUntil: 'networkidle0' });
 		// Changing detail query parameters does not count as a fresh record view.
 		const lastView = timestamp();

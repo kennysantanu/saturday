@@ -479,6 +479,152 @@ test('production stage/history actions, result round trips and read-only overvie
 		await button('Discard changes');
 		await waitForDialogClosed(page, { label: 'Edit history dialog to close after discard' });
 		await settle();
+		// Long note toggle stays below the expanded text, and Edit history sits at the top right.
+		const longHistoryNote =
+			'Line one of a long history note.\nLine two with details.\nLine three with follow-up.\nLine four with context.\n' +
+			'Extended history note content to exceed the preview limit. '.repeat(6);
+		await clickWhenReady(page, 'button[aria-label^="Edit history: General note"]', {
+			label: 'Edit history: General note button (long note layout)'
+		});
+		await waitForSelectorReady(page, '#correction-note', {
+			label: 'Edit history note field',
+			visible: true
+		});
+		await page.locator('#correction-note').fill(longHistoryNote);
+		await saveDialog('Edit history');
+		const collapsedLayout = await page.$eval(
+			'button[aria-label^="Edit history: General note"]',
+			(btn) => {
+				const li = btn.closest('li');
+				const details = li.querySelector('details.expandable-text');
+				const preview = details.querySelector('.expandable-preview');
+				const expandLabel = details.querySelector('.expand-label');
+				const label = li.querySelector('p');
+				const textSpan = btn.querySelector('span');
+				const rect = (el) => {
+					const r = el.getBoundingClientRect();
+					return {
+						top: r.top,
+						bottom: r.bottom,
+						left: r.left,
+						right: r.right,
+						width: r.width,
+						height: r.height
+					};
+				};
+				return {
+					open: details.open,
+					li: rect(li),
+					label: rect(label),
+					btn: rect(btn),
+					textSpan: rect(textSpan),
+					preview: rect(preview),
+					expandLabel: rect(expandLabel)
+				};
+			}
+		);
+		assert.equal(collapsedLayout.open, false);
+		assert(collapsedLayout.btn.left > collapsedLayout.label.left);
+		assert(Math.abs(collapsedLayout.btn.right - collapsedLayout.li.right) <= 2);
+		assert(collapsedLayout.btn.bottom <= collapsedLayout.preview.top + 2);
+		assert(collapsedLayout.textSpan.width > 0 && collapsedLayout.textSpan.height > 0);
+		assert(collapsedLayout.expandLabel.top >= collapsedLayout.preview.bottom - 1);
+		assert(collapsedLayout.expandLabel.height >= 44);
+		await page.$eval('button[aria-label^="Edit history: General note"]', (btn) =>
+			btn.closest('li').querySelector('details.expandable-text > summary').click()
+		);
+		const expandedLayout = await page.$eval(
+			'button[aria-label^="Edit history: General note"]',
+			(btn) => {
+				const li = btn.closest('li');
+				const details = li.querySelector('details.expandable-text');
+				const summary = details.querySelector('summary');
+				const collapseLabel = details.querySelector('.collapse-label');
+				const fullText = details.querySelector('p');
+				const rect = (el) => {
+					const r = el.getBoundingClientRect();
+					return {
+						top: r.top,
+						bottom: r.bottom,
+						left: r.left,
+						right: r.right,
+						width: r.width,
+						height: r.height
+					};
+				};
+				return {
+					open: details.open,
+					btn: rect(btn),
+					summary: rect(summary),
+					collapseLabel: rect(collapseLabel),
+					fullText: rect(fullText)
+				};
+			}
+		);
+		assert.equal(expandedLayout.open, true);
+		assert(Math.abs(expandedLayout.fullText.top - collapsedLayout.preview.top) <= 2);
+		assert(expandedLayout.collapseLabel.top >= expandedLayout.fullText.bottom - 1);
+		assert(expandedLayout.summary.top >= expandedLayout.fullText.bottom - 1);
+		assert(expandedLayout.collapseLabel.height >= 44);
+		assert(Math.abs(expandedLayout.btn.top - collapsedLayout.btn.top) <= 2);
+		assert(expandedLayout.btn.bottom <= expandedLayout.fullText.top + 2);
+		await page.setViewport({ width: 320, height: 900 });
+		await settle();
+		assert(await page.$eval('html', (el) => el.scrollWidth <= innerWidth + 1));
+		const mobileLayout = await page.$eval(
+			'button[aria-label^="Edit history: General note"]',
+			(btn) => {
+				const li = btn.closest('li');
+				const fullText = li.querySelector('details.expandable-text > p');
+				const textSpan = btn.querySelector('span');
+				const icon = btn.querySelector('svg');
+				const rect = (el) => {
+					const r = el.getBoundingClientRect();
+					return {
+						top: r.top,
+						bottom: r.bottom,
+						left: r.left,
+						right: r.right,
+						width: r.width,
+						height: r.height
+					};
+				};
+				return {
+					li: rect(li),
+					btn: rect(btn),
+					textSpan: rect(textSpan),
+					icon: rect(icon),
+					fullText: rect(fullText)
+				};
+			}
+		);
+		assert(mobileLayout.btn.width >= 44 && mobileLayout.btn.height >= 44);
+		assert.equal(mobileLayout.textSpan.width, 0);
+		assert.equal(mobileLayout.textSpan.height, 0);
+		assert(Math.abs(mobileLayout.btn.right - mobileLayout.li.right) <= 2);
+		assert(mobileLayout.btn.bottom <= mobileLayout.fullText.top + 2);
+		assert(
+			Math.abs(
+				mobileLayout.icon.left +
+					mobileLayout.icon.width / 2 -
+					(mobileLayout.btn.left + mobileLayout.btn.width / 2)
+			) <= 1.5
+		);
+		await page.setViewport({ width: 1280, height: 960 });
+		await settle();
+		await clickWhenReady(page, 'button[aria-label^="Edit history: General note"]', {
+			label: 'Edit history: General note button (restore short note)'
+		});
+		await waitForSelectorReady(page, '#correction-note', {
+			label: 'Edit history note field',
+			visible: true
+		});
+		await page.locator('#correction-note').fill('Corrected in browser');
+		await saveDialog('Edit history');
+		assert.equal(
+			getJob(job.id).updates.find((entry) => entry.id === browserEntry.id).note,
+			'Corrected in browser'
+		);
 		await clickWhenReady(page, 'button[aria-label^="Edit history: General note"]', {
 			label: 'Edit history: General note button (responsive checks)'
 		});
@@ -517,7 +663,7 @@ test('production stage/history actions, result round trips and read-only overvie
 								r.left >= 0 &&
 								r.right <= innerWidth &&
 								r.height >= 44 &&
-								(i === 0 || r.bottom <= rects[i - 1].top)
+								(i === 0 || r.top >= rects[i - 1].bottom)
 						)
 					);
 				}
@@ -574,7 +720,9 @@ test('production stage/history actions, result round trips and read-only overvie
 		await saveDialog('Add reminder');
 		assert.equal(listReminders({ job_id: job.id }).reminders[0].note, 'Phone follow-up');
 		assert.equal(await page.$('button::-p-text(Clear follow-up)'), null);
-		await button('Edit reminder');
+		await clickWhenReady(page, 'button[aria-label^="Edit reminder"]', {
+			label: 'Edit reminder button (phone)'
+		});
 		await waitForSelectorReady(page, '#reminder-note', {
 			label: 'Edit reminder note field',
 			visible: true
@@ -750,10 +898,124 @@ test('production stage/history actions, result round trips and read-only overvie
 		}
 		const native = await browser.newPage();
 		await native.setJavaScriptEnabled(false);
-		await native.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`);
+		await native.setViewport({ width: 390, height: 844 });
+		await native.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`, {
+			waitUntil: 'networkidle0'
+		});
+		const noJsPhoneHeader = await native.evaluate((jobId) => {
+			const star = document.querySelector('#job-star-form button');
+			const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+			return {
+				starVisible: Boolean(star?.checkVisibility()),
+				editVisible: Boolean(edit?.checkVisibility()),
+				noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1
+			};
+		}, job.id);
+		assert.equal(noJsPhoneHeader.starVisible, true, JSON.stringify(noJsPhoneHeader));
+		assert.equal(noJsPhoneHeader.editVisible, true, JSON.stringify(noJsPhoneHeader));
+		assert.equal(noJsPhoneHeader.noOverflow, true, JSON.stringify(noJsPhoneHeader));
+		const beforeNoJsStar = getJob(job.id).isStarred;
 		await Promise.all([native.waitForNavigation(), native.click('form[action^="?/star"] button')]);
 		assert.equal(new URL(native.url()).searchParams.get('return_to'), dashboardReturn);
+		assert.equal(getJob(job.id).isStarred, !beforeNoJsStar);
 		await native.close();
+
+		// Desktop header keeps Star and Edit visible while Job actions holds only Delete job.
+		await page.goto(base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`, {
+			waitUntil: 'networkidle0'
+		});
+		const desktopHeader = await page.evaluate((jobId) => {
+			const star = document.querySelector('#job-star-form button');
+			const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+			return {
+				starVisible: Boolean(star?.checkVisibility()),
+				editVisible: Boolean(edit?.checkVisibility())
+			};
+		}, job.id);
+		assert.equal(desktopHeader.starVisible, true, JSON.stringify(desktopHeader));
+		assert.equal(desktopHeader.editVisible, true, JSON.stringify(desktopHeader));
+		await clickWhenReady(page, 'button[aria-label="Job actions"]', {
+			label: 'Desktop Job actions trigger'
+		});
+		await page.waitForSelector('[role="menuitem"]');
+		assert.deepEqual(
+			await page.$$eval('[role="menuitem"]', (els) => els.map((el) => el.textContent?.trim())),
+			['Delete job']
+		);
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="menuitem"]', { hidden: true });
+
+		// Phone JS header folds Star/Unstar and Edit into Job actions with >=44px coarse-pointer items.
+		const phoneHeader = await browser.newPage();
+		phoneHeader.on('pageerror', (e) => errors.push(e.message));
+		await phoneHeader.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+		await phoneHeader.goto(
+			base + `/jobs/${job.id}?return_to=${encodeURIComponent(dashboardReturn)}`,
+			{ waitUntil: 'networkidle0' }
+		);
+		await waitForPage(
+			phoneHeader,
+			'compact phone header to hide Star and Edit buttons',
+			(jobId) => {
+				const star = document.querySelector('#job-star-form button');
+				const edit = document.querySelector(`a[href^="/jobs/${jobId}/edit"]`);
+				return !star?.checkVisibility() && !edit?.checkVisibility();
+			},
+			[job.id]
+		);
+		assert.equal(
+			await phoneHeader.evaluate(() => matchMedia('(pointer: coarse)').matches),
+			true,
+			'Expected touch/mobile viewport emulation to match pointer: coarse'
+		);
+		const beforeMenuStar = getJob(job.id).isStarred;
+		const expectedStarLabel = beforeMenuStar ? 'Unstar' : 'Star';
+		await clickWhenReady(phoneHeader, 'button[aria-label="Job actions"]', {
+			label: 'Phone Job actions trigger'
+		});
+		await phoneHeader.waitForSelector('[role="menuitem"]');
+		const phoneMenuItems = await phoneHeader.$$eval('[role="menuitem"]', (els) =>
+			els.map((el) => ({
+				text: el.textContent?.trim() ?? '',
+				height: el.getBoundingClientRect().height
+			}))
+		);
+		assert.deepEqual(
+			phoneMenuItems.map((item) => item.text),
+			[expectedStarLabel, 'Edit', 'Delete job'],
+			JSON.stringify(phoneMenuItems)
+		);
+		assert(
+			phoneMenuItems.every((item) => item.height >= 44),
+			`Expected coarse-pointer action-menu items >= 44px: ${JSON.stringify(phoneMenuItems)}`
+		);
+		await clickWhenReady(phoneHeader, `[role="menuitem"]::-p-text(${expectedStarLabel})`, {
+			label: `Phone Job actions ${expectedStarLabel} menu item`
+		});
+		await waitForPage(
+			phoneHeader,
+			`hidden star form aria-pressed=${!beforeMenuStar}`,
+			(value) =>
+				document.querySelector('#job-star-form button')?.getAttribute('aria-pressed') ===
+				String(value),
+			[!beforeMenuStar]
+		);
+		await phoneHeader.waitForNetworkIdle({ idleTime: 300, timeout: 15000 });
+		assert.equal(getJob(job.id).isStarred, !beforeMenuStar);
+		assert.equal(new URL(phoneHeader.url()).searchParams.get('return_to'), dashboardReturn);
+		await clickWhenReady(phoneHeader, 'button[aria-label="Job actions"]', {
+			label: 'Phone Job actions trigger after star toggle'
+		});
+		await phoneHeader.waitForSelector('[role="menuitem"]');
+		assert.deepEqual(
+			await phoneHeader.$$eval('[role="menuitem"]', (els) =>
+				els.map((el) => el.textContent?.trim())
+			),
+			[!beforeMenuStar ? 'Unstar' : 'Star', 'Edit', 'Delete job']
+		);
+		await phoneHeader.keyboard.press('Escape');
+		await phoneHeader.waitForSelector('[role="menuitem"]', { hidden: true });
+		await phoneHeader.close();
 
 		const person = createNetwork({ name: 'Draft protection contact', organization: 'Return QA' });
 		linkJobNetwork({ job_id: job.id, network_id: person.id, notes: 'Saved relationship' });
@@ -852,7 +1114,9 @@ test('production stage/history actions, result round trips and read-only overvie
 		assert.equal(listReminders({ network_id: person.id }).reminders[0].note, 'Unsaved follow-up');
 		// Existing reminder and interaction removal use the same editor pattern as Jobs.
 		assert.equal(await page.$('main form[action*="clearFollowUp"]'), null);
-		await button('Edit reminder');
+		await clickWhenReady(page, 'button[aria-label^="Edit reminder"]', {
+			label: 'Network Edit reminder button'
+		});
 		await waitForSelectorReady(page, '#reminder-editor', {
 			label: 'Network Edit reminder form',
 			visible: true
@@ -864,7 +1128,9 @@ test('production stage/history actions, result round trips and read-only overvie
 		await waitForDialogClosed(page, { label: 'Network Edit reminder dialog to close' });
 		await settle();
 		assert.equal(listReminders({ network_id: person.id }).reminders[0].note, 'Reminder edit');
-		await button('Edit reminder');
+		await clickWhenReady(page, 'button[aria-label^="Edit reminder"]', {
+			label: 'Network Edit reminder button (delete)'
+		});
 		await waitForSelectorReady(page, '#reminder-editor', {
 			label: 'Network Edit reminder form (delete)',
 			visible: true
@@ -891,7 +1157,7 @@ test('production stage/history actions, result round trips and read-only overvie
 				'#network-interaction [data-slot="dialog-footer"]',
 				(el) => getComputedStyle(el).flexDirection
 			),
-			'column-reverse'
+			'column'
 		);
 		const actions = await page.$$eval(
 			'#network-interaction [data-slot="dialog-footer"] button',
@@ -968,11 +1234,133 @@ test('production stage/history actions, result round trips and read-only overvie
 		await waitForDialogClosed(page, { label: 'Delete interaction dialog to close' });
 		await settle();
 		assert.equal(listNetworkUpdates({ network_id: person.id }).updates.length, 0);
-		await button('Edit link note');
+		const openLinkedItemMenu = async (sectionSelector, title) => {
+			await waitForSelectorReady(
+				page,
+				`${sectionSelector} [data-linked-item] button[aria-label^="More actions for"]`,
+				{ label: `Linked item menu trigger for ${title}`, visible: true }
+			);
+			const clicked = await page.evaluate(
+				({ sectionSelector, title }) => {
+					const section = document.querySelector(sectionSelector);
+					const item = [...(section?.querySelectorAll('[data-linked-item]') ?? [])].find((el) =>
+						el.textContent?.includes(title)
+					);
+					const trigger = item?.querySelector('button[aria-label^="More actions for"]');
+					if (!(trigger instanceof HTMLElement)) return false;
+					trigger.click();
+					return true;
+				},
+				{ sectionSelector, title }
+			);
+			assert(clicked, `Expected linked item menu trigger for ${title}`);
+			await page.waitForSelector('[role="menuitem"]');
+		};
+		const closeLinkedItemMenu = async () => {
+			await page.keyboard.press('Escape');
+			await page.waitForSelector('[role="menuitem"]', { hidden: true });
+			await settle();
+		};
+		const assertLinkedItemMenuLayout = async (sectionSelector, expectedTitle, mobile) => {
+			const layout = await page.$eval(
+				sectionSelector,
+				(section, expectedTitle) => {
+					const rect = (el) => {
+						const r = el.getBoundingClientRect();
+						return {
+							top: r.top,
+							bottom: r.bottom,
+							left: r.left,
+							right: r.right,
+							width: r.width,
+							height: r.height
+						};
+					};
+					const item = [...section.querySelectorAll('[data-linked-item]')].find((el) =>
+						el.textContent?.includes(expectedTitle)
+					);
+					const header = item?.firstElementChild;
+					const link = header?.querySelector('a.link');
+					const btn = item?.querySelector('button[aria-label^="More actions for"]');
+					const note = [...(item?.children ?? [])].find((el) =>
+						el.textContent?.includes('Relationship note:')
+					);
+					const icon = btn?.querySelector('svg');
+					return {
+						ariaLabel: btn?.getAttribute('aria-label') ?? '',
+						title: btn?.getAttribute('title') ?? '',
+						item: item ? rect(item) : null,
+						header: header ? rect(header) : null,
+						link: link ? rect(link) : null,
+						note: note ? rect(note) : null,
+						btn: btn ? rect(btn) : null,
+						icon: icon ? rect(icon) : null,
+						noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1
+					};
+				},
+				expectedTitle
+			);
+			assert.equal(layout.ariaLabel, `More actions for ${expectedTitle}`, JSON.stringify(layout));
+			assert.equal(layout.title, layout.ariaLabel);
+			assert(
+				layout.item && layout.header && layout.link && layout.note && layout.btn && layout.icon,
+				JSON.stringify(layout)
+			);
+			assert.equal(layout.noOverflow, true, JSON.stringify(layout));
+			assert(layout.btn.left > layout.link.left, JSON.stringify(layout));
+			assert(Math.abs(layout.btn.right - layout.item.right) <= 2, JSON.stringify(layout));
+			assert(Math.abs(layout.btn.top - layout.header.top) <= 2, JSON.stringify(layout));
+			assert(layout.btn.bottom <= layout.header.bottom + 1, JSON.stringify(layout));
+			assert(layout.note.top >= layout.header.bottom - 1, JSON.stringify(layout));
+			assert(layout.btn.bottom <= layout.note.top + 2, JSON.stringify(layout));
+			if (mobile) {
+				assert(layout.btn.width >= 44 && layout.btn.height >= 44, JSON.stringify(layout));
+				assert(
+					Math.abs(
+						layout.icon.left + layout.icon.width / 2 - (layout.btn.left + layout.btn.width / 2)
+					) <= 1.5,
+					JSON.stringify(layout)
+				);
+			}
+			await openLinkedItemMenu(sectionSelector, expectedTitle);
+			const items = await page.$$eval('[role="menuitem"]', (els) =>
+				els.map((el) => ({
+					text: el.textContent?.trim() ?? '',
+					icons: el.querySelectorAll('svg').length,
+					variant: el.getAttribute('data-variant'),
+					noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1
+				}))
+			);
+			assert.deepEqual(
+				items.map((item) => item.text),
+				['Edit link note', 'Unlink'],
+				JSON.stringify(items)
+			);
+			assert(
+				items.every((item) => item.icons >= 1),
+				JSON.stringify(items)
+			);
+			assert.equal(items[1].variant, 'destructive', JSON.stringify(items));
+			assert(
+				items.every((item) => item.noOverflow),
+				JSON.stringify(items)
+			);
+			await closeLinkedItemMenu();
+		};
+		await assertLinkedItemMenuLayout('#person-linked-jobs', 'Workflow QA', false);
+		await page.setViewport({ width: 320, height: 900 });
+		await settle();
+		await assertLinkedItemMenuLayout('#person-linked-jobs', 'Workflow QA', true);
+		await openLinkedItemMenu('#person-linked-jobs', 'Workflow QA');
+		await clickWhenReady(page, '[role="menuitem"]::-p-text(Edit link note)', {
+			label: 'Network Edit link note menu item (mobile)'
+		});
 		await waitForSelectorReady(page, '#relationship_notes', {
 			label: 'Network link note field',
 			visible: true
 		});
+		await page.setViewport({ width: 1280, height: 900 });
+		await settle();
 		await page.locator('#relationship_notes').fill('Unsaved Network link note');
 		await keepDraft('#relationship_notes', 'Unsaved Network link note', () =>
 			page.mouse.click(1, 1)
@@ -981,11 +1369,20 @@ test('production stage/history actions, result round trips and read-only overvie
 		assert.equal(listNetworks({ job_id: job.id }).networks[0].job_link.notes, 'Saved relationship');
 
 		await page.goto(base + detail, { waitUntil: 'networkidle0' });
-		await button('Edit link note');
+		await assertLinkedItemMenuLayout('#job-network', 'Draft protection contact', false);
+		await page.setViewport({ width: 320, height: 900 });
+		await settle();
+		await assertLinkedItemMenuLayout('#job-network', 'Draft protection contact', true);
+		await openLinkedItemMenu('#job-network', 'Draft protection contact');
+		await clickWhenReady(page, '[role="menuitem"]::-p-text(Edit link note)', {
+			label: 'Job Edit link note menu item (mobile)'
+		});
 		await waitForSelectorReady(page, '#network_relationship_note', {
 			label: 'Job link note field',
 			visible: true
 		});
+		await page.setViewport({ width: 1280, height: 960 });
+		await settle();
 		await page.locator('#network_relationship_note').fill('Unsaved Job link note');
 		await keepDraft('#network_relationship_note', 'Unsaved Job link note', () =>
 			clickWhenReady(page, '#job-link-note button[data-variant="ghost"]', {
@@ -1226,6 +1623,71 @@ test('production stage/history actions, result round trips and read-only overvie
 			'job-network',
 			'job-description'
 		]);
+		const assertContinuousExpander = async (selector, expectedInitial, expectedRevealed) => {
+			const collapsed = await page.$eval(selector, (details) => {
+				const initialItems = [...details.previousElementSibling.querySelectorAll(':scope > li')];
+				const summary = details.querySelector(':scope > summary');
+				const lastInitial = initialItems.at(-1).getBoundingClientRect();
+				const summaryRect = summary.getBoundingClientRect();
+				return {
+					open: details.open,
+					initialCount: initialItems.filter((el) => el.checkVisibility()).length,
+					summaryHeight: summaryRect.height,
+					summaryAfterInitial: summaryRect.top >= lastInitial.bottom - 1
+				};
+			});
+			assert.equal(collapsed.open, false);
+			assert.equal(collapsed.initialCount, expectedInitial);
+			assert(collapsed.summaryHeight >= 44);
+			assert(collapsed.summaryAfterInitial);
+
+			await page.click(`${selector} > summary`);
+			const expanded = await page.$eval(selector, (details) => {
+				const initialItems = [...details.previousElementSibling.querySelectorAll(':scope > li')];
+				const revealedItems = [...details.querySelectorAll(':scope > ol > li, :scope > ul > li')];
+				const summary = details.querySelector(':scope > summary');
+				const rect = (el) => {
+					const r = el.getBoundingClientRect();
+					return { top: r.top, bottom: r.bottom, height: r.height };
+				};
+				const firstInitial = rect(initialItems[0]);
+				const secondInitial = rect(initialItems[1]);
+				const lastInitial = rect(initialItems.at(-1));
+				const firstRevealed = rect(revealedItems[0]);
+				const lastRevealed = rect(revealedItems.at(-1));
+				const summaryRect = rect(summary);
+				return {
+					open: details.open,
+					revealedCount: revealedItems.filter((el) => el.checkVisibility()).length,
+					normalGap: secondInitial.top - firstInitial.bottom,
+					seamGap: firstRevealed.top - lastInitial.bottom,
+					revealedAfterInitial: firstRevealed.top >= lastInitial.bottom - 1,
+					summaryAfterRevealed: summaryRect.top >= lastRevealed.bottom - 1,
+					summaryHeight: summaryRect.height
+				};
+			});
+			assert.equal(expanded.open, true);
+			assert.equal(expanded.revealedCount, expectedRevealed);
+			assert(
+				expanded.revealedAfterInitial,
+				`${selector}: revealed items follow initial items (${JSON.stringify(expanded)})`
+			);
+			assert(
+				expanded.summaryAfterRevealed,
+				`${selector}: summary moves after revealed items (${JSON.stringify(expanded)})`
+			);
+			assert(
+				expanded.summaryHeight >= 44,
+				`${selector}: summary keeps >=44px tap target (${JSON.stringify(expanded)})`
+			);
+			assert(
+				Math.abs(expanded.seamGap - expanded.normalGap) <= 2,
+				`${selector}: seam gap (${expanded.seamGap}) matches normal gap (${expanded.normalGap}) (${JSON.stringify(expanded)})`
+			);
+
+			await page.click(`${selector} > summary`);
+			assert.equal(await page.$eval(selector, (el) => el.open), false);
+		};
 		assert.equal(
 			await page.$$eval(
 				'#job-documents li',
@@ -1233,19 +1695,9 @@ test('production stage/history actions, result round trips and read-only overvie
 			),
 			3
 		);
-		await page.click('#more-job-documents > summary');
-		assert.equal(
-			await page.$$eval(
-				'#job-documents li',
-				(items) => items.filter((el) => el.checkVisibility()).length
-			),
-			6
-		);
-		await page.click('#more-job-documents > summary');
-		assert.equal(await page.$eval('#more-job-history', (el) => el.open), false);
-		await page.click('#more-job-history > summary');
-		assert.equal(await page.$eval('#more-job-history', (el) => el.open), true);
-		await page.click('#more-job-history > summary');
+		await assertContinuousExpander('#more-job-documents', 3, 3);
+		await assertContinuousExpander('#more-job-history', 5, 4);
+		await assertContinuousExpander('#more-upcoming-history', 3, 1);
 		await page.click('#job-description summary');
 		assert(
 			await page.$eval(

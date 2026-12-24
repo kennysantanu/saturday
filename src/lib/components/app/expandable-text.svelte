@@ -12,7 +12,7 @@
 			>
 			<span class="expand-label">Show more</span><span class="collapse-label">Show less</span>
 		</summary>
-		<p class="mt-2 break-words whitespace-pre-wrap">{text}</p>
+		<p class="break-words whitespace-pre-wrap">{text}</p>
 	</details>
 {:else}
 	<p class="break-words whitespace-pre-wrap">{text}</p>

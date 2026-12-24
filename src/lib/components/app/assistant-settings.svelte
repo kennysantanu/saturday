@@ -38,7 +38,7 @@
 			<p class="text-sm font-medium" role="status">
 				{copied === 'config' ? 'Configuration copied' : 'Local desktop configuration'}
 			</p>
-			<Button onclick={() => copy('config', data.configuration)}>
+			<Button variant="outline" onclick={() => copy('config', data.configuration)}>
 				{#if copied === 'config'}<Check data-icon="inline-start" />Copied{:else}<Clipboard
 						data-icon="inline-start"
 					/>Copy configuration{/if}

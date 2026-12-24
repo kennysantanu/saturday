@@ -46,10 +46,21 @@ test('unlinking a job-person link confirms when a relationship note would be los
 	const jobWhitespaceNote = createJob({ job_title: 'Release Engineer', company_name: 'Delta' });
 	const jobNoJs = createJob({ job_title: 'Frontend Lead', company_name: 'Epsilon' });
 	const jobForeignOnly = createJob({ job_title: 'Security Engineer', company_name: 'Zeta' });
+	const jobLongNote = createJob({ job_title: 'Principal Designer', company_name: 'Theta' });
 	const personWithNote = networks.createNetwork({ name: 'Dana Referrer' });
 	const personWithoutNote = networks.createNetwork({ name: 'Morgan Plain' });
 	const personNoJs = networks.createNetwork({ name: 'Riley Native' });
 	const personOther = networks.createNetwork({ name: 'Casey Other' });
+	const personLongNote = networks.createNetwork({ name: 'Jordan Longnote' });
+	const longNoteTail = 'LONG_NOTE_END_MARKER_42';
+	const longRelationshipNote =
+		'Line 1: Met Jordan after the distributed systems talk.\n' +
+		'Line 2: Discussed hiring manager expectations, team roadmap, and platform ownership.\n' +
+		'Line 3: Jordan offered to share context with the recruiter once the portfolio is ready.\n' +
+		'Line 4: Follow-up notes and extra context repeated to exercise dialog scrolling on narrow phones. '.repeat(
+			14
+		) +
+		`\nFinal detail: ${longNoteTail}`;
 
 	networks.linkJobNetwork({
 		job_id: jobA.id,
@@ -101,6 +112,12 @@ test('unlinking a job-person link confirms when a relationship note would be los
 		job_id: jobForeignOnly.id,
 		network_id: personOther.id,
 		notes: 'Foreign-only link note'
+	});
+	// Long relationship note for expandable preview checks on both routes.
+	networks.linkJobNetwork({
+		job_id: jobLongNote.id,
+		network_id: personLongNote.id,
+		notes: longRelationshipNote
 	});
 
 	const socket = createServer();
@@ -204,6 +221,27 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			networks.jobLinkNote({ job_id: jobB.id, network_id: personWithNote.id }).note,
 			'Second job note'
 		);
+
+		// Long relationship notes render an ExpandableText disclosure in the 409 notice on both routes.
+		const refusedLongJobSide = await rawPost(`/jobs/${jobLongNote.id}?/networkUnlink`, {
+			network_id: String(personLongNote.id)
+		});
+		assert.equal(refusedLongJobSide.status, 409);
+		const refusedLongJobHtml = await refusedLongJobSide.text();
+		assert.match(refusedLongJobHtml, /<details class="expandable-text">/);
+		assert(refusedLongJobHtml.includes('Show more'));
+		assert(refusedLongJobHtml.includes('Show less'));
+		assert(refusedLongJobHtml.includes(longNoteTail));
+
+		const refusedLongPersonSide = await rawPost(`/networks/${personLongNote.id}?/unlink`, {
+			job_id: String(jobLongNote.id)
+		});
+		assert.equal(refusedLongPersonSide.status, 409);
+		const refusedLongPersonHtml = await refusedLongPersonSide.text();
+		assert.match(refusedLongPersonHtml, /<details class="expandable-text">/);
+		assert(refusedLongPersonHtml.includes('Show more'));
+		assert(refusedLongPersonHtml.includes('Show less'));
+		assert(refusedLongPersonHtml.includes(longNoteTail));
 
 		// No-JS confirm completion: extract the native 409 confirm form and POST it on both routes,
 		// preserving return_to and page params while dropping the action key.
@@ -346,10 +384,27 @@ test('unlinking a job-person link confirms when a relationship note would be los
 		page.on('pageerror', (e) => pageErrors.push(e.message));
 		await page.setViewport({ width: 1280, height: 900 });
 		const settle = () => page.waitForNetworkIdle({ idleTime: 300 });
+		const openLinkedMenu = async (target, title) => {
+			const clicked = await target.evaluate((title) => {
+				const item = [...document.querySelectorAll('[data-linked-item]')].find((el) =>
+					el.textContent?.includes(title)
+				);
+				const trigger = item?.querySelector('button[aria-label^="More actions for"]');
+				if (!(trigger instanceof HTMLElement)) return false;
+				trigger.click();
+				return true;
+			}, title);
+			assert(clicked, `Expected linked item menu for ${title}`);
+			await target.waitForSelector('[role="menuitem"]');
+		};
+		const unlinkViaMenu = async (target, title) => {
+			await openLinkedMenu(target, title);
+			await target.locator('[role="menuitem"]::-p-text(Unlink)').click();
+		};
 
-		// 1. Job detail page: unlink person WITH note -> dialog appears, Cancel preserves link and note.
+		// 1. Job detail page: unlink person WITH note -> dialog appears, Escape and Cancel restore focus and preserve link/note.
 		await page.goto(`${base}/jobs/${jobA.id}`, { waitUntil: 'networkidle0' });
-		await page.locator('button[aria-label="Unlink Dana Referrer"]').click();
+		await unlinkViaMenu(page, 'Dana Referrer');
 		await page.waitForSelector('[role="dialog"]');
 		const jobDialogText = await page.$eval('[role="dialog"]', (el) => el.textContent ?? '');
 		assert.match(jobDialogText, /Unlink and lose the note\?/);
@@ -361,8 +416,21 @@ test('unlinking a job-person link confirms when a relationship note would be los
 		assert(jobDialogText.includes('Met at PMI chapter, referred by Dana'));
 		assert.doesNotMatch(jobDialogText, /Staff Architect/);
 
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Dana Referrer'
+		);
+
+		await unlinkViaMenu(page, 'Dana Referrer');
+		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Dana Referrer'
+		);
 		await page.reload({ waitUntil: 'networkidle0' });
 		assert.equal(
 			networks.jobLinkNote({ job_id: jobA.id, network_id: personWithNote.id }).note,
@@ -371,7 +439,7 @@ test('unlinking a job-person link confirms when a relationship note would be los
 		assert.match(await page.content(), /Met at PMI chapter, referred by Dana/);
 
 		// 2. Job detail page: confirm unlink -> link and note are removed, no Undo offered.
-		await page.locator('button[aria-label="Unlink Dana Referrer"]').click();
+		await unlinkViaMenu(page, 'Dana Referrer');
 		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button[type="submit"]').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
@@ -398,9 +466,12 @@ test('unlinking a job-person link confirms when a relationship note would be los
 				if (document.querySelector('[role="dialog"]')) window.__markDialog();
 			}).observe(document.body, { childList: true, subtree: true });
 		});
-		await page.locator('button[aria-label="Unlink Morgan Plain"]').click();
+		await unlinkViaMenu(page, 'Morgan Plain');
 		await page.waitForFunction(
-			() => !document.querySelector('button[aria-label="Unlink Morgan Plain"]')
+			() =>
+				![...document.querySelectorAll('[data-linked-item]')].some((el) =>
+					el.textContent?.includes('Morgan Plain')
+				)
 		);
 		await settle();
 		assert.equal(dialogOpened, false);
@@ -409,9 +480,9 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			false
 		);
 
-		// 4. Person detail page: unlink job WITH note -> Cancel keeps it, Confirm removes it.
+		// 4. Person detail page: unlink job WITH note -> Escape and Cancel restore focus and keep it, Confirm removes it.
 		await page.goto(`${base}/networks/${personWithNote.id}`, { waitUntil: 'networkidle0' });
-		await page.locator('button[aria-label="Unlink Staff Architect"]').click();
+		await unlinkViaMenu(page, 'Staff Architect');
 		await page.waitForSelector('[role="dialog"]');
 		const personDialogText = await page.$eval('[role="dialog"]', (el) => el.textContent ?? '');
 		assert.match(personDialogText, /Unlink and lose the note\?/);
@@ -421,15 +492,27 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			)
 		);
 		assert(personDialogText.includes('Second job note'));
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Staff Architect'
+		);
+		await unlinkViaMenu(page, 'Staff Architect');
+		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		assert.equal(
+			await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? null),
+			'More actions for Staff Architect'
+		);
 		await page.reload({ waitUntil: 'networkidle0' });
 		assert.equal(
 			networks.jobLinkNote({ job_id: jobB.id, network_id: personWithNote.id }).note,
 			'Second job note'
 		);
 
-		await page.locator('button[aria-label="Unlink Staff Architect"]').click();
+		await unlinkViaMenu(page, 'Staff Architect');
 		await page.waitForSelector('[role="dialog"]');
 		await page.locator('[role="dialog"] button[type="submit"]').click();
 		await page.waitForSelector('[role="dialog"]', { hidden: true });
@@ -450,9 +533,12 @@ test('unlinking a job-person link confirms when a relationship note would be los
 				if (document.querySelector('[role="dialog"]')) window.__markDialog();
 			}).observe(document.body, { childList: true, subtree: true });
 		});
-		await page.locator('button[aria-label="Unlink Systems Analyst"]').click();
+		await unlinkViaMenu(page, 'Systems Analyst');
 		await page.waitForFunction(
-			() => !document.querySelector('button[aria-label="Unlink Systems Analyst"]')
+			() =>
+				![...document.querySelectorAll('[data-linked-item]')].some((el) =>
+					el.textContent?.includes('Systems Analyst')
+				)
 		);
 		await settle();
 		assert.equal(dialogOpened, false);
@@ -461,9 +547,12 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			false
 		);
 
-		await page.locator('button[aria-label="Unlink Release Engineer"]').click();
+		await unlinkViaMenu(page, 'Release Engineer');
 		await page.waitForFunction(
-			() => !document.querySelector('button[aria-label="Unlink Release Engineer"]')
+			() =>
+				![...document.querySelectorAll('[data-linked-item]')].some((el) =>
+					el.textContent?.includes('Release Engineer')
+				)
 		);
 		await settle();
 		assert.equal(dialogOpened, false);
@@ -472,6 +561,149 @@ test('unlinking a job-person link confirms when a relationship note would be los
 			false
 		);
 		assert.equal(networks.networkLinkIds({ network_id: personWithNote.id }).length, 0);
+
+		// 6. Long relationship note: ConfirmDialog renders ExpandableText on both routes, expanding
+		// reveals the full note inline without dismissing the dialog, and mobile stays scrollable.
+		const assertLongNoteDialog = async (url, unlinkTitle) => {
+			await page.setViewport({ width: 1280, height: 900 });
+			await page.goto(url, { waitUntil: 'networkidle0' });
+			await unlinkViaMenu(page, unlinkTitle);
+			await page.waitForSelector('[role="dialog"]');
+			const collapsed = await page.$eval('[role="dialog"]', (dialog) => {
+				const details = dialog.querySelector('details.expandable-text');
+				const summary = details.querySelector(':scope > summary');
+				const full = details.querySelector(':scope > p');
+				return {
+					open: details.open,
+					previewVisible: details.querySelector('.expandable-preview').checkVisibility(),
+					expandVisible: summary.querySelector('.expand-label').checkVisibility(),
+					collapseVisible: summary.querySelector('.collapse-label').checkVisibility(),
+					fullVisible: full.checkVisibility()
+				};
+			});
+			assert.equal(collapsed.open, false);
+			assert.equal(collapsed.previewVisible, true);
+			assert.equal(collapsed.expandVisible, true);
+			assert.equal(collapsed.collapseVisible, false);
+			assert.equal(collapsed.fullVisible, false);
+
+			await page.click('[role="dialog"] details.expandable-text > summary');
+			const expanded = await page.$eval('[role="dialog"]', (dialog) => {
+				const details = dialog.querySelector('details.expandable-text');
+				const summary = details.querySelector(':scope > summary');
+				const full = details.querySelector(':scope > p');
+				return {
+					dialogPresent: dialog.checkVisibility(),
+					open: details.open,
+					fullVisible: full.checkVisibility(),
+					fullText: full.innerText,
+					summaryText: summary.innerText.replace(/\s+/g, ' ').trim(),
+					summaryAfterFull:
+						summary.getBoundingClientRect().top >= full.getBoundingClientRect().bottom - 1
+				};
+			});
+			assert.equal(expanded.dialogPresent, true);
+			assert.equal(expanded.open, true);
+			assert.equal(expanded.fullVisible, true);
+			assert(expanded.fullText.includes(longNoteTail));
+			assert.equal(expanded.summaryText, 'Show less');
+			assert.equal(expanded.summaryAfterFull, true);
+
+			// Mobile 320px viewport: no horizontal overflow, dialog scrolls vertically, and buttons stay reachable.
+			await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
+			await page.setViewport({ width: 320, height: 568 });
+			await page.goto(url, { waitUntil: 'networkidle0' });
+			await unlinkViaMenu(page, unlinkTitle);
+			await page.waitForSelector('[role="dialog"]');
+			await page.click('[role="dialog"] details.expandable-text > summary');
+			const mobile = await page.$eval('[role="dialog"]', (dialog) => {
+				const cancel = [...dialog.querySelectorAll('button')].find(
+					(b) => b.textContent?.trim() === 'Cancel'
+				);
+				const confirm = dialog.querySelector('button[type="submit"]');
+				dialog.scrollTop = dialog.scrollHeight;
+				const dialogRect = dialog.getBoundingClientRect();
+				const cancelRect = cancel.getBoundingClientRect();
+				const confirmRect = confirm.getBoundingClientRect();
+				return {
+					pageNoOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+					dialogNoHorizontalOverflow: dialog.scrollWidth <= dialog.clientWidth + 1,
+					dialogBounded: dialogRect.height <= window.innerHeight,
+					scrollable: dialog.scrollHeight > dialog.clientHeight,
+					cancelVisible:
+						cancelRect.bottom <= dialogRect.bottom + 2 && cancelRect.top >= dialogRect.top - 2,
+					confirmVisible:
+						confirmRect.bottom <= dialogRect.bottom + 2 && confirmRect.top >= dialogRect.top - 2
+				};
+			});
+			assert.equal(mobile.pageNoOverflow, true, JSON.stringify(mobile));
+			assert.equal(mobile.dialogNoHorizontalOverflow, true, JSON.stringify(mobile));
+			assert.equal(mobile.dialogBounded, true, JSON.stringify(mobile));
+			assert.equal(mobile.scrollable, true, JSON.stringify(mobile));
+			assert.equal(mobile.cancelVisible, true, JSON.stringify(mobile));
+			assert.equal(mobile.confirmVisible, true, JSON.stringify(mobile));
+
+			await page.locator('[role="dialog"] button::-p-text(Cancel)').click();
+			await page.waitForSelector('[role="dialog"]', { hidden: true });
+		};
+
+		await assertLongNoteDialog(`${base}/jobs/${jobLongNote.id}`, 'Jordan Longnote');
+		assert.equal(
+			networks.jobLinkNote({ job_id: jobLongNote.id, network_id: personLongNote.id }).note,
+			longRelationshipNote
+		);
+		await assertLongNoteDialog(`${base}/networks/${personLongNote.id}`, 'Principal Designer');
+		assert.equal(
+			networks.jobLinkNote({ job_id: jobLongNote.id, network_id: personLongNote.id }).note,
+			longRelationshipNote
+		);
+
+		// 7. No-JS browser flow with a long relationship note: native form post lands on 409 notice,
+		// and ExpandableText opens natively to reveal the full note before confirming.
+		const plain = await browser.newPage();
+		await plain.setJavaScriptEnabled(false);
+		await plain.setViewport({ width: 390, height: 844 });
+		await plain.goto(`${base}/jobs/${jobLongNote.id}`, { waitUntil: 'networkidle0' });
+		await Promise.all([
+			plain.waitForNavigation({ waitUntil: 'networkidle0' }),
+			plain.click('button[aria-label="Unlink Jordan Longnote"]')
+		]);
+		const noJsNoticeCollapsed = await plain.$eval('[role="alert"]', (notice) => {
+			const details = notice.querySelector('details.expandable-text');
+			return {
+				open: details.open,
+				expandVisible: details.querySelector('.expand-label').checkVisibility(),
+				fullVisible: details.querySelector(':scope > p').checkVisibility()
+			};
+		});
+		assert.equal(noJsNoticeCollapsed.open, false);
+		assert.equal(noJsNoticeCollapsed.expandVisible, true);
+		assert.equal(noJsNoticeCollapsed.fullVisible, false);
+
+		await plain.click('[role="alert"] details.expandable-text > summary');
+		const noJsNoticeExpanded = await plain.$eval('[role="alert"]', (notice) => {
+			const details = notice.querySelector('details.expandable-text');
+			const summary = details.querySelector(':scope > summary');
+			const full = details.querySelector(':scope > p');
+			return {
+				open: details.open,
+				fullVisible: full.checkVisibility(),
+				fullText: full.innerText,
+				summaryText: summary.innerText.replace(/\s+/g, ' ').trim(),
+				summaryAfterFull:
+					summary.getBoundingClientRect().top >= full.getBoundingClientRect().bottom - 1,
+				noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1
+			};
+		});
+		assert.equal(noJsNoticeExpanded.open, true);
+		assert.equal(noJsNoticeExpanded.fullVisible, true);
+		assert(noJsNoticeExpanded.fullText.includes(longNoteTail));
+		assert.equal(noJsNoticeExpanded.summaryText, 'Show less');
+		assert.equal(noJsNoticeExpanded.summaryAfterFull, true);
+		assert.equal(noJsNoticeExpanded.noOverflow, true);
+		await plain.close();
+
 		assert.deepEqual(pageErrors, []);
 	} finally {
 		await browser?.close();

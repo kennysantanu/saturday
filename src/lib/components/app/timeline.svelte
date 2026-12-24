@@ -20,16 +20,24 @@
 	let {
 		entries,
 		onedit,
-		scheduled = false
+		scheduled = false,
+		class: className
 	}: {
 		entries: Entry[];
 		onedit: (entry: Entry) => void;
 		/** True for future-dated entries: hollow marker and a Scheduled badge. */
 		scheduled?: boolean;
+		class?: string;
 	} = $props();
 </script>
 
-<ol class={cn('space-y-6 border-l pl-5', scheduled ? 'border-primary/30' : 'border-border')}>
+<ol
+	class={cn(
+		'space-y-6 border-l pl-5',
+		scheduled ? 'border-primary/30' : 'border-border',
+		className
+	)}
+>
 	{#each entries as entry (entry.id)}
 		<li class="relative">
 			<span
@@ -56,24 +64,24 @@
 						{/if}
 					</p>
 				</div>
-			</div>
-			{#if entry.note}
-				<div
-					class="mt-2 text-sm leading-relaxed break-words whitespace-pre-wrap text-muted-foreground"
-				>
-					<ExpandableText text={entry.note} limit={280} lines={4} />
-				</div>
-			{/if}
-			<div class="mt-2 flex flex-wrap gap-2">
 				<Button
 					variant="ghost"
 					size="sm"
+					class="shrink-0 max-sm:size-11 max-sm:px-0 max-sm:has-data-[icon=inline-start]:pl-0"
 					onclick={() => onedit(entry)}
+					title="Edit history"
 					aria-label={`Edit history: ${entry.label} · ${formatDate(entry.date)}`}
 				>
-					<Pencil data-icon="inline-start" aria-hidden="true" />Edit history
+					<Pencil data-icon="inline-start" class="size-4 sm:size-3.5" aria-hidden="true" /><span
+						class="hidden sm:inline">Edit history</span
+					>
 				</Button>
 			</div>
+			{#if entry.note}
+				<div class="mt-2 text-sm leading-relaxed break-words text-muted-foreground">
+					<ExpandableText text={entry.note} limit={280} lines={4} />
+				</div>
+			{/if}
 		</li>
 	{/each}
 </ol>

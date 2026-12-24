@@ -170,7 +170,9 @@
 		})}
 		class="form-actions"
 	>
-		<Button type="submit"><Archive data-icon="inline-start" />Download database and files</Button>
+		<Button type="submit" variant="outline"
+			><Archive data-icon="inline-start" />Download database and files</Button
+		>
 	</form>
 	<p class="meta-text text-muted-foreground">
 		One ZIP holds your database and every document. Keep it somewhere other than this machine:
