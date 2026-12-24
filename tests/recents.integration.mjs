@@ -177,7 +177,11 @@ test('page-specific Recent buttons precede Add actions without tabs and preserve
 			['Extensions', 'Settings']
 		);
 		await page.locator('.tab-more-link[href="/extensions"]').click();
-		await page.waitForFunction(() => location.pathname === '/extensions');
+		await page.waitForFunction(
+			() =>
+				location.pathname === '/extensions' &&
+				document.querySelector('button[aria-label="More"]')?.getAttribute('aria-current') === 'page'
+		);
 		await page.waitForSelector('.tab-more-popover', { hidden: true });
 		assert.equal(
 			await page.$eval('button[aria-label="More"]', (el) => el.getAttribute('aria-current')),
