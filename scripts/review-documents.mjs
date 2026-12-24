@@ -412,7 +412,8 @@ try {
 	await page.waitForSelector('[role=dialog]', { hidden: true });
 	await settled();
 	assert.equal(networks.listNetworkJobs({ network_id: personId }).total, 1);
-	await page.locator('button::-p-text(Edit link note)').click();
+	await page.click('button[aria-label="More actions for Senior engineer"]');
+	await page.locator('[role="menuitem"]::-p-text(Edit link note)').click();
 	await page.waitForSelector('#relationship_notes');
 	await settled();
 	await page.type('#relationship_notes', ' and referrer');
@@ -444,7 +445,8 @@ try {
 	assert.equal(networks.getNetwork(personId).interaction_count, 0);
 	await page.goto(`${base}/jobs/${job.id}`, { waitUntil: 'networkidle0' });
 	assert.ok((await page.content()).includes('Hiring manager and referrer'));
-	await page.locator('button::-p-text(Edit link note)').click();
+	await page.click('button[aria-label="More actions for Alex Example"]');
+	await page.locator('[role="menuitem"]::-p-text(Edit link note)').click();
 	await page.waitForSelector('#network_relationship_note');
 	await settled();
 	await page.$eval('#network_relationship_note', (e) => {
@@ -455,7 +457,8 @@ try {
 	await page.waitForSelector('[role=dialog]', { hidden: true });
 	await settled();
 	assert.equal(networks.listNetworkJobs({ network_id: personId }).jobs[0].job_link.notes, null);
-	await page.locator('button[aria-label="Unlink Alex Example"]').click();
+	await page.click('button[aria-label="More actions for Alex Example"]');
+	await page.locator('[role="menuitem"]::-p-text(Unlink)').click();
 	await page.waitForFunction(() => document.body.textContent.includes('No linked people yet'));
 	await settled();
 	await page.locator('a::-p-text(Link person)').click();
