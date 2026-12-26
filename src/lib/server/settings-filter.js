@@ -72,6 +72,7 @@ const ALLOWED_BLOCKED_REASONS = new Set([
 	'check_superseded',
 	'local_dirty',
 	'strict_port_unsupported',
+	'launcher_unsupported',
 	'lan_restart_required',
 	'web_unmanaged',
 	'assistant_old_runtime',
@@ -632,6 +633,7 @@ export function sanitizeLanUpdateView(view) {
 	} else if (state === 'blocked') {
 		tone = [
 			'strict_port_unsupported',
+			'launcher_unsupported',
 			'web_unmanaged',
 			'assistant_old_runtime',
 			'assistant_unverified'
@@ -678,6 +680,11 @@ export function sanitizeLanUpdateView(view) {
 				title = 'Update incompatible';
 				reason =
 					'This candidate does not support strict-port update restarts. Keep the current build or check again.';
+				break;
+			case 'launcher_unsupported':
+				title = 'Update incompatible';
+				reason =
+					'This candidate does not support the installed managed MCP launcher contract. Keep the current build or check again.';
 				break;
 			case 'lan_restart_required':
 				title = 'Restart required before updating';
@@ -773,7 +780,7 @@ export function sanitizeLanUpdateActionError(error) {
 		case 'LOCAL_DIRTY':
 			return 'Local source changes on the server computer block updating.';
 		case 'CANDIDATE_METADATA':
-			return 'This candidate does not support strict-port update restarts.';
+			return 'This candidate does not support the required update or launcher compatibility contract.';
 		case 'SERVER_GENERATION_MISMATCH':
 			return 'Saturday restarted since this page loaded. Refresh Settings and try again.';
 		case 'LAN_RESTART_REQUIRED':

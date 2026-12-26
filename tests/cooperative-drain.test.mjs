@@ -895,11 +895,26 @@ test('managed setup installs mcp-entry.mjs (including 0.1.7 bootstrap), assistan
 			assert.equal(statSync(entryPath).mode & 0o777, 0o700);
 		}
 
-		// assistantConfiguration emits mcp-entry.mjs for managed installations, direct entry for source.
-		const managedCfg = assistantConfiguration(config);
+		// assistantConfiguration emits mcp-entry.mjs without mutable env paths for managed installations, direct entry with env for source.
+		const refreshedConfig = getInstallation();
+		assert.equal(refreshedConfig.mcp_launcher?.contract_version, 1);
+		assert.equal(refreshedConfig.mcp_launcher?.node_path, config.node_path);
+		assert.match(refreshedConfig.mcp_launcher?.entry_sha256, /^[a-f0-9]{64}$/);
+		const managedCfg = assistantConfiguration(refreshedConfig);
 		assert.deepEqual(managedCfg.entry.args, [entryPath]);
-		const sourceCfg = assistantConfiguration({ ...config, mode: 'source' });
+		assert.equal(managedCfg.entry.env, undefined);
+		const sourceCfg = assistantConfiguration({ ...refreshedConfig, mode: 'source' });
 		assert.deepEqual(sourceCfg.entry.args, [join(config.code_root, 'build', 'mcp', 'index.js')]);
+		assert.equal(sourceCfg.entry.env.SATURDAY_DB_PATH, config.database);
+
+		const historicalEnv = {
+			SATURDAY_INSTALLATION_PATH: config.descriptor_path,
+			SATURDAY_PROJECT_ROOT: config.code_root,
+			SATURDAY_DB_PATH: config.database,
+			SATURDAY_FILES_PATH: config.files,
+			SATURDAY_EXTENSION_STATE_PATH: config.extension_state,
+			SATURDAY_EXTENSIONS_PATH: config.extension_code
+		};
 
 		// Removing this installation's own older direct entry succeeds without a false ownership error.
 		const directRemovePath = join(f.root, 'assistant_client_direct_remove.json');
@@ -910,7 +925,7 @@ test('managed setup installs mcp-entry.mjs (including 0.1.7 bootstrap), assistan
 					saturday: {
 						command: config.node_path,
 						args: [join(config.code_root, 'build', 'mcp', 'index.js')],
-						env: managedCfg.entry.env
+						env: historicalEnv
 					}
 				}
 			})
@@ -918,13 +933,34 @@ test('managed setup installs mcp-entry.mjs (including 0.1.7 bootstrap), assistan
 		const removedDirect = await configureAssistantJson(directRemovePath, {
 			remove: true,
 			confirm: true,
-			value: config
+			value: refreshedConfig
 		});
 		assert.equal(removedDirect.status, 'removed');
 		assert.equal(
 			JSON.parse(await fs.readFile(directRemovePath, 'utf8')).mcpServers.saturday,
 			undefined
 		);
+
+		// Removing this installation's historical one-shot managed entry with explicit env also succeeds.
+		const legacyManagedRemovePath = join(f.root, 'assistant_client_legacy_managed_remove.json');
+		await fs.writeFile(
+			legacyManagedRemovePath,
+			JSON.stringify({
+				mcpServers: {
+					saturday: {
+						command: config.node_path,
+						args: [entryPath],
+						env: historicalEnv
+					}
+				}
+			})
+		);
+		const removedLegacyManaged = await configureAssistantJson(legacyManagedRemovePath, {
+			remove: true,
+			confirm: true,
+			value: refreshedConfig
+		});
+		assert.equal(removedLegacyManaged.status, 'removed');
 
 		// Removing an entry belonging to another installation is still refused.
 		const foreignRemovePath = join(f.root, 'assistant_client_foreign.json');
@@ -935,13 +971,17 @@ test('managed setup installs mcp-entry.mjs (including 0.1.7 bootstrap), assistan
 					saturday: {
 						command: config.node_path,
 						args: ['/other/saturday/build/mcp/index.js'],
-						env: managedCfg.entry.env
+						env: historicalEnv
 					}
 				}
 			})
 		);
 		await assert.rejects(
-			configureAssistantJson(foreignRemovePath, { remove: true, confirm: true, value: config }),
+			configureAssistantJson(foreignRemovePath, {
+				remove: true,
+				confirm: true,
+				value: refreshedConfig
+			}),
 			/belongs to another installation/
 		);
 
@@ -954,34 +994,34 @@ test('managed setup installs mcp-entry.mjs (including 0.1.7 bootstrap), assistan
 					saturday: {
 						command: config.node_path,
 						args: [join(config.code_root, 'build', 'mcp', 'index.js')],
-						env: managedCfg.entry.env
+						env: historicalEnv
 					}
 				}
 			})
 		);
 		await assert.rejects(
-			configureAssistantJson(clientConfigPath, { confirm: true, value: config }),
+			configureAssistantJson(clientConfigPath, { confirm: true, value: refreshedConfig }),
 			/--replace/
 		);
 		const refreshed = await configureAssistantJson(clientConfigPath, {
 			confirm: true,
 			replace: true,
-			value: config
+			value: refreshedConfig
 		});
 		assert.equal(refreshed.status, 'prepared');
-		assert.deepEqual(
-			JSON.parse(await fs.readFile(clientConfigPath, 'utf8')).mcpServers.saturday.args,
-			[entryPath]
-		);
+		const savedManagedEntry = JSON.parse(await fs.readFile(clientConfigPath, 'utf8')).mcpServers
+			.saturday;
+		assert.deepEqual(savedManagedEntry.args, [entryPath]);
+		assert.equal(savedManagedEntry.env, undefined);
 
 		// Unowned file at mcp-entry.mjs is preserved by removeManagedMcpEntry and Uninstall.
 		await fs.writeFile(entryPath, '// unowned custom file\n');
-		await assert.rejects(removeManagedMcpEntry(config), /unowned/);
+		await assert.rejects(removeManagedMcpEntry(refreshedConfig), /unowned/);
 		assert.equal(existsSync(entryPath), true, 'unowned file preserved');
 
 		// Restore owned entry and verify Uninstall removes it.
 		await fs.rm(entryPath);
-		await installManagedMcpEntry(config);
+		await installManagedMcpEntry(refreshedConfig);
 		assert.equal(existsSync(entryPath), true);
 		const uninstallOp = await queueOperation('uninstall', {
 			confirm: true,
@@ -1043,20 +1083,20 @@ test('one-shot managed MCP entry handles redial while fenced, rename interval, r
 		await client.close();
 		client = null;
 
-		// 3. Registration race: winning fence causes startMcpServer to fail with BUSY -> entry releases startup admission BEFORE waiting again, then retries through exported startMcpServer().
+		// 3. Registration race: winning fence causes startMcpServer to fail with BUSY -> entry releases startup admission BEFORE waiting again, then retries in a fresh child through exported startMcpServer().
 		const raceBundle = join(f.app, 'build/mcp/index.js');
 		const originalBundleBytes = await fs.readFile(raceBundle);
 		const realBundleCopy = join(f.app, 'build/mcp/real-mcp-bundle.mjs');
 		await fs.writeFile(realBundleCopy, originalBundleBytes);
-		// Create a shim bundle that simulates a fence winning on attempt 1, verifies admission is released during wait, and succeeds on attempt 2!
+		// Persist call count in raceLog across child process attempts so attempt 1 defers with BUSY and attempt 2 succeeds.
 		const raceLog = join(f.root, 'race-log.json');
 		await fs.writeFile(
 			raceBundle,
 			`import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { startMcpServer as realStart } from ${JSON.stringify(`file://${realBundleCopy}`)};
-let calls = 0;
 export async function startMcpServer(opts) {
-	calls += 1;
+	const prev = existsSync(${JSON.stringify(raceLog)}) ? JSON.parse(readFileSync(${JSON.stringify(raceLog)}, 'utf8')) : { calls: 0 };
+	const calls = prev.calls + 1;
 	writeFileSync(${JSON.stringify(raceLog)}, JSON.stringify({ calls, hadAdmission: Boolean(opts?.startupAdmission) }));
 	if (calls === 1) {
 		const err = new Error('Simulated registration race fence');

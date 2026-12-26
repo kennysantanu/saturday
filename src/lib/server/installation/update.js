@@ -198,7 +198,9 @@ export async function checkUpdates({ request } = {}) {
 		const local = await localCodeState(config),
 			target = await selectTarget(config, request);
 		if (target.available === true) {
-			const candidate = await candidateMetadata(target.commit, request || github, target);
+			const candidate = await candidateMetadata(target.commit, request || github, target, {
+				config
+			});
 			target.requirements = candidate.requirements;
 			target.version = candidate.version;
 			if (config.build?.commit && target.commit && config.build.commit !== target.commit)
@@ -553,7 +555,7 @@ export function readUpdateView(
 			);
 			const reason = runningElsewhere
 				? `Saturday installed ${builtName}, and is currently running on ${resolvedServer.url} (port ${resolvedServer.port}) instead of the original port ${operation.original_endpoint.port}. Stop Saturday before using Retry start on port ${operation.original_endpoint.port}, or keep using this address and check for updates.`
-				: `Saturday installed ${builtName}, but could not verify its restart on the original address. ${operation.error || operation.readiness?.error || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'}`;
+				: `Saturday installed ${builtName}, but could not verify its restart on the original address. ${operation.error || operation.readiness?.error || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'} Connected managed assistants remain usable on the installed build while Retry start restores the web interface.`;
 			return {
 				...base,
 				state: 'restart_failed',
@@ -608,7 +610,7 @@ export function readUpdateView(
 				state: 'ready',
 				tone: 'info',
 				title: operation.operation === 'repair' ? 'Repair complete' : 'Update ready',
-				reason: `Saturday is ready on ${readyDisplay}. If your assistant did not reconnect automatically, use Reconnect Saturday, then verify with get_saturday_info.`,
+				reason: `Saturday is ready on ${readyDisplay}. Managed assistant connections resume automatically on the new build; if your client uses a direct connection or disconnected, use Reconnect Saturday and verify with get_saturday_info.`,
 				step: operation.step ?? null,
 				target: readyBuild,
 				action: { kind: 'check', label: 'Check for updates' }
@@ -793,6 +795,23 @@ export function readUpdateView(
 			action: { kind: 'check', label: 'Check again' }
 		};
 	}
+	if (
+		config?.mode === 'managed' &&
+		config?.mcp_launcher &&
+		target.requirements?.mcp_launcher_api !== config.mcp_launcher.contract_version
+	) {
+		return {
+			...base,
+			state: 'blocked',
+			blockedReason: 'launcher_unsupported',
+			tone: 'error',
+			title: 'Update incompatible',
+			reason:
+				'This candidate does not support the installed managed MCP launcher contract. Keep the current build or check again.',
+			target: targetView,
+			action: { kind: 'check', label: 'Check again' }
+		};
+	}
 	if (resolvedNetwork?.restart_required === true) {
 		return {
 			...base,
@@ -875,7 +894,7 @@ export function readUpdateView(
 					title: assistantConnection.notice?.title || 'Assistant connected',
 					message:
 						assistantConnection.notice?.message ||
-						'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish, then disconnect your assistant automatically before updating. Use Reconnect Saturday afterward if your client does not reconnect automatically.'
+						'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish before updating. Managed launcher connections stay open and resume automatically on the new build; direct connections disconnect and may need Reconnect Saturday afterward.'
 				}
 			: null;
 	return {

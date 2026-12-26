@@ -94,6 +94,7 @@
 		"access_api": 1,
 		"lan_api": 1,
 		"strict_port_api": 1,
+		"mcp_launcher_api": 1,
 		"node_minimum": "22.13.0",
 		"storage": {
 			"database": {

@@ -17,7 +17,7 @@ import {
 	acquireDirectoryLock,
 	ensureRecordedDirectories,
 	checkRecordedDirectories,
-	installManagedMcpEntry,
+	prepareManagedMcpLauncher,
 	resolveNpmCli
 } from '../src/lib/server/installation.js';
 import { initializeAccessSettings } from '../src/lib/server/access-settings.js';
@@ -82,6 +82,27 @@ try {
 		config = getInstallation();
 		if (values.managed && config.mode !== 'managed')
 			throw new Error('An existing source installation will not be relocated by setup.');
+		if (
+			config.mode === 'managed' &&
+			process.env.SATURDAY_SETUP_STAGING !== '1' &&
+			config.runtime_owned !== true &&
+			!existsSync(config.node_path) &&
+			existsSync(source.node_path)
+		) {
+			const priorHistory = Array.isArray(config.runtime_history) ? config.runtime_history : [];
+			const alreadyRecorded = priorHistory.some(
+				(entry) => entry && entry.node_path === config.node_path && entry.owned === false
+			);
+			config.runtime_history = alreadyRecorded
+				? priorHistory
+				: [
+						...priorHistory,
+						{ root: config.runtime_root, node_path: config.node_path, owned: false }
+					];
+			config.node_path = source.node_path;
+			config.runtime_root = source.runtime_root;
+			await atomicJson(path, config);
+		}
 	} else {
 		if (
 			values.managed &&
@@ -254,8 +275,39 @@ try {
 	const inconsistent = checkRecordedDirectories(config);
 	if (inconsistent.length)
 		throw new Error(`Installation paths are inconsistent: ${inconsistent.join('; ')}.`);
+	let launcherConflictWarning = null;
+	let launcherRepinned = false;
 	if (config.mode === 'managed' && process.env.SATURDAY_SETUP_STAGING !== '1') {
-		await installManagedMcpEntry({ ...config, descriptor_path: path });
+		try {
+			const prepared = await prepareManagedMcpLauncher({ ...config, descriptor_path: path });
+			if (prepared?.metadata) {
+				config.mcp_launcher = prepared.metadata;
+				config.setup.mcp_launcher = {
+					status: 'complete',
+					completed_at: new Date().toISOString(),
+					...(prepared.repinned
+						? { repinned: true, previous_node_path: prepared.previous_node_path }
+						: {})
+				};
+				if (prepared.repinned) {
+					launcherRepinned = true;
+					say(
+						`Pinned MCP launcher Node changed from ${prepared.previous_node_path} to ${prepared.metadata.node_path}. Refresh your assistant configuration (--replace --confirm for JSON clients, or copy fresh config from Settings).`
+					);
+				}
+			}
+		} catch (launcherError) {
+			if (
+				launcherError?.code === 'MCP_LAUNCHER_CONFLICT' &&
+				process.env.SATURDAY_ALLOW_LAUNCHER_CONFLICT === '1'
+			) {
+				launcherConflictWarning = launcherError.message;
+				config.setup.mcp_launcher = { status: 'conflict', message: launcherError.message };
+				say(`Warning: ${launcherError.message}`);
+			} else {
+				throw launcherError;
+			}
+		}
 	}
 	config.requirements = {
 		node: JSON.parse(await fs.readFile(join(config.code_root, 'package.json'), 'utf8')).engines
@@ -271,6 +323,8 @@ try {
 		logs_path: config.logs,
 		build: config.build,
 		steps: config.setup,
+		...(launcherConflictWarning ? { warning: launcherConflictWarning } : {}),
+		...(launcherRepinned ? { configuration_changed: true } : {}),
 		app_ready: existsSync(join(config.code_root, 'build', 'index.js')),
 		mcp_ready: existsSync(join(config.code_root, 'build', 'mcp', 'index.js'))
 	};

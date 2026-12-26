@@ -191,3 +191,43 @@ test('Windows shortcut results persist without stdout, preserve Unicode and reje
 		'shortcut-helper.js'
 	]);
 });
+
+test('Windows launcher environment sanitization normalizes mixed-case keys and preserves CA/proxy variables', async () => {
+	const { buildChildEnvironment } = await import('../scripts/mcp-entry.mjs');
+	const config = {
+		code_root: 'C:\\Users\\Example ü\\Saturday\\app',
+		database: 'C:\\Users\\Example ü\\Saturday\\data\\saturday.db',
+		files: 'C:\\Users\\Example ü\\Saturday\\data\\files',
+		extension_state: 'C:\\Users\\Example ü\\Saturday\\data\\extensions',
+		extension_code: 'C:\\Users\\Example ü\\Saturday\\extensions',
+		pdf_cache: 'C:\\Users\\Example ü\\Saturday\\runtime\\chrome'
+	};
+	const env = buildChildEnvironment(
+		config,
+		'C:\\Users\\Example ü\\Saturday\\installation.json',
+		{
+			Path: 'C:\\Windows\\System32;C:\\Node',
+			USERPROFILE: 'C:\\Users\\Example ü',
+			https_proxy: 'http://corp-proxy:8443',
+			Node_Extra_Ca_Certs: 'C:\\corp\\ca.pem',
+			npm_config_cafile: 'C:\\corp\\npm-ca.pem',
+			Node_Options: '--require=evil.cjs',
+			NODE_PATH: 'C:\\evil',
+			Saturday_Project_Root: 'C:\\other\\app',
+			saturday_maintenance_token: 'secret',
+			puppeteer_cache_dir: 'C:\\old-chrome'
+		},
+		'win32'
+	);
+	assert.equal(env.Path, 'C:\\Windows\\System32;C:\\Node');
+	assert.equal(env.https_proxy, 'http://corp-proxy:8443');
+	assert.equal(env.Node_Extra_Ca_Certs, 'C:\\corp\\ca.pem');
+	assert.equal(env.npm_config_cafile, 'C:\\corp\\npm-ca.pem');
+	assert.equal(env.Node_Options, undefined);
+	assert.equal(env.NODE_PATH, undefined);
+	assert.equal(env.Saturday_Project_Root, undefined);
+	assert.equal(env.saturday_maintenance_token, undefined);
+	assert.equal(env.puppeteer_cache_dir, undefined);
+	assert.equal(env.SATURDAY_PROJECT_ROOT, config.code_root);
+	assert.equal(env.PUPPETEER_CACHE_DIR, config.pdf_cache);
+});

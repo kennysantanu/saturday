@@ -689,7 +689,7 @@ test('early refusal before staging for legacy, old v2 without drain_api, unverif
 				kind: 'development',
 				commit: 'd'.repeat(40),
 				available: true,
-				requirements: { strict_port_api: 1 }
+				requirements: { strict_port_api: 1, mcp_launcher_api: 1 }
 			},
 			fingerprint = await codeFingerprint(f.app),
 			checkId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
@@ -1027,7 +1027,7 @@ test('failed updates leave terminal state without staging and preserve installed
 				kind: 'development',
 				commit: 'd'.repeat(40),
 				available: true,
-				requirements: { strict_port_api: 1 }
+				requirements: { strict_port_api: 1, mcp_launcher_api: 1 }
 			};
 		await fs.mkdir(paths.root, { recursive: true });
 		const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
@@ -1209,7 +1209,7 @@ test('assistantConnectionNotice distinguishes capable MCP, old v2, legacy, unman
 		assert.equal(genuineRes.capable, true);
 		assert.equal(genuineRes.blockedKind, null);
 		assert.equal(genuineRes.notice.title, 'Assistant connected');
-		assert.match(genuineRes.notice.message, /disconnect your assistant automatically/i);
+		assert.match(genuineRes.notice.message, /resume automatically on the new build/i);
 	} finally {
 		for (const child of [liveMcp, oldMcp, unmanagedWeb, sleeper]) {
 			if (child && child.exitCode === null && child.signalCode === null) {
@@ -4441,6 +4441,392 @@ test('live setup quick exit and onSpawn cleanup, post-commit exception preserves
 	} finally {
 		if (identityListener) await identityListener.close();
 		if (unrelatedChild && unrelatedChild.exitCode === null) unrelatedChild.kill('SIGKILL');
+		for (const k of Object.keys(process.env)) if (!(k in prior)) delete process.env[k];
+		Object.assign(process.env, prior);
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test('launcher-enabled installation rejects missing/incompatible mcp_launcher_api at check, queue, view, and staging while direct installs stay eligible', async () => {
+	const f = await fixture();
+	const prior = { ...process.env };
+	Object.assign(process.env, f.env);
+	try {
+		const { prepareManagedMcpLauncher } = await import('../src/lib/server/installation.js');
+		const installedSha = '1'.repeat(40);
+		const targetSha = '2'.repeat(40);
+		const desc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		desc.build = { id: `dev.${installedSha.slice(0, 12)}`, commit: installedSha, dirty: false };
+		const prepared = await prepareManagedMcpLauncher({ ...desc, descriptor_path: f.descriptor });
+		desc.mcp_launcher = prepared.metadata;
+		await fs.writeFile(f.descriptor, JSON.stringify(desc, null, 2));
+
+		const makePkgRequest = (launcherApiValue) => async (path) => {
+			if (path === '/releases?per_page=100&page=1') return [];
+			if (path === '/commits/main') return { sha: targetSha };
+			if (path === `/compare/${installedSha}...${targetSha}`)
+				return { status: 'ahead', ahead_by: 1, behind_by: 0 };
+			if (path.startsWith('/contents/package.json')) {
+				const candPkg = JSON.parse(JSON.stringify(pkg));
+				if (launcherApiValue === undefined) delete candPkg.saturday.mcp_launcher_api;
+				else candPkg.saturday.mcp_launcher_api = launcherApiValue;
+				return {
+					encoding: 'base64',
+					content: Buffer.from(JSON.stringify(candPkg)).toString('base64')
+				};
+			}
+			throw new Error(`unexpected github path ${path}`);
+		};
+
+		// 1. Rejected at checkUpdates for missing and unsupported (2) mcp_launcher_api.
+		for (const bad of [undefined, 2]) {
+			await assert.rejects(checkUpdates({ request: makePkgRequest(bad) }), {
+				code: 'CANDIDATE_METADATA'
+			});
+		}
+
+		// 2. Blocked in readUpdateView and rejected at queueCheckedUpdate when check lacks mcp_launcher_api: 1.
+		const paths = operationPaths(getInstallation());
+		const fp = await codeFingerprint(f.app);
+		const checkId = randomUUID();
+		const badReqs = { ...pkg.saturday };
+		delete badReqs.mcp_launcher_api;
+		await fs.mkdir(paths.root, { recursive: true });
+		await fs.writeFile(
+			paths.check,
+			JSON.stringify({
+				format: 'saturday.update-check',
+				version: 1,
+				purpose: 'update',
+				id: checkId,
+				installation_id: desc.installation_id,
+				checked_at: new Date().toISOString(),
+				local: { dirty: false, fingerprint: fp },
+				target: {
+					kind: 'development',
+					ref: 'main',
+					commit: targetSha,
+					version: pkg.version,
+					available: true,
+					direction: 'ahead',
+					requirements: badReqs
+				}
+			})
+		);
+		const view = readUpdateView(getInstallation());
+		assert.equal(view.state, 'blocked');
+		assert.equal(view.blockedReason, 'launcher_unsupported');
+		await assert.rejects(
+			queueCheckedUpdate({ checkId, confirm: true }, { spawnWorker: async () => process.pid }),
+			{ code: 'CANDIDATE_METADATA' }
+		);
+
+		// 3. Rejected again at staging in executeOperation when extracted candidate package.json lacks mcp_launcher_api: 1.
+		const stagedDir = join(f.root, 'staged-no-launcher-api');
+		await copySource('.', stagedDir);
+		const stagedPkg = JSON.parse(await fs.readFile(join(stagedDir, 'package.json'), 'utf8'));
+		delete stagedPkg.saturday.mcp_launcher_api;
+		await fs.writeFile(join(stagedDir, 'package.json'), JSON.stringify(stagedPkg, null, 2));
+
+		const okCheckId = randomUUID();
+		const target = {
+			kind: 'development',
+			ref: 'main',
+			commit: targetSha,
+			version: pkg.version,
+			available: true,
+			direction: 'ahead',
+			requirements: { ...pkg.saturday, strict_port_api: 1, mcp_launcher_api: 1 }
+		};
+		await fs.writeFile(
+			paths.check,
+			JSON.stringify({
+				format: 'saturday.update-check',
+				version: 1,
+				purpose: 'update',
+				id: okCheckId,
+				installation_id: desc.installation_id,
+				checked_at: new Date().toISOString(),
+				local: { dirty: false, fingerprint: fp },
+				target
+			})
+		);
+		const queued = await queueCheckedUpdate(
+			{ checkId: okCheckId, confirm: true },
+			{ spawnWorker: async () => process.pid }
+		);
+		await executeOperation(queued.id, {
+			downloadSource: async () => ({ source: stagedDir }),
+			copySource,
+			resolveTarget: async () => target,
+			onRun: makeStubBuildRun(f)
+		});
+		const failed = operationStatus();
+		assert.equal(failed.status, 'failed');
+		assert.equal(failed.error_code, 'CANDIDATE_METADATA');
+		assert.match(failed.error, /managed MCP launcher contract/i);
+
+		// 4. Non-launcher (direct-only) installation still accepts candidates without mcp_launcher_api.
+		const directDesc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		delete directDesc.mcp_launcher;
+		await fs.writeFile(f.descriptor, JSON.stringify(directDesc, null, 2));
+		const directCheck = await checkUpdates({ request: makePkgRequest(undefined) });
+		assert.equal(directCheck.target.available, true);
+	} finally {
+		for (const k of Object.keys(process.env)) if (!(k in prior)) delete process.env[k];
+		Object.assign(process.env, prior);
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test('branch move reports edited launcher conflict without blocking completion, and Uninstall publishes tombstone before removal and retains partial-cleanup receipt on Windows sharing violation', async () => {
+	const f = await fixture();
+	const prior = { ...process.env };
+	Object.assign(process.env, f.env);
+	try {
+		const { prepareManagedMcpLauncher, managedMcpEntryPath } =
+			await import('../src/lib/server/installation.js');
+		const config = getInstallation();
+		const prepared = await prepareManagedMcpLauncher(config);
+		const descWithLauncher = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		descWithLauncher.mcp_launcher = prepared.metadata;
+		await fs.writeFile(f.descriptor, JSON.stringify(descWithLauncher, null, 2));
+
+		// 1. User edits mcp-entry.mjs -> branch move must still succeed, preserve edited file, and report conflict warning!
+		await fs.writeFile(prepared.path, '// custom user launcher edit\n');
+		const sha = 'e'.repeat(40);
+		const devReq = async (path) => {
+			if (path === '/commits/dev') return { sha };
+			if (path.startsWith('/contents/package.json'))
+				return { encoding: 'base64', content: Buffer.from(JSON.stringify(pkg)).toString('base64') };
+			throw new Error(`unexpected github path ${path}`);
+		};
+		const review = await branchCompatibility({
+			ref: 'dev',
+			config: getInstallation(),
+			request: devReq
+		});
+		const exp = await beginSwitchExport(
+			{ check_id: review.id, backup_id: 'b-edit-1' },
+			getInstallation()
+		);
+		await completeSwitchExport(
+			{
+				export_id: exp.id,
+				backup_id: 'b-edit-1',
+				filename: 'saturday-edit.zip',
+				bytes: 512,
+				sha256: '2'.repeat(64)
+			},
+			getInstallation()
+		);
+		const moveOp = await queueBranchSwitch(
+			{
+				ref: 'dev',
+				commit: sha,
+				check_id: review.id,
+				export_id: exp.id,
+				backup_id: 'b-edit-1',
+				download_sha256: '2'.repeat(64),
+				download_bytes: 512,
+				confirm: true
+			},
+			{ config: getInstallation(), request: devReq, spawnWorker: async () => process.pid }
+		);
+		await executeOperation(moveOp.id, {
+			downloadSource: async () => ({ source: f.app }),
+			copySource,
+			request: devReq,
+			onRun: async (cmd, args, options, defaultRun, hooks) => {
+				if (args[1] === 'ci' || (args[1] === 'run' && args[2] === 'build')) {
+					await fs.mkdir(join(options.cwd, 'build/mcp'), { recursive: true });
+					await fs.writeFile(join(options.cwd, 'build/index.js'), '// built\n');
+					if (!existsSync(join(options.cwd, 'node_modules'))) {
+						await fs.symlink(resolve('node_modules'), join(options.cwd, 'node_modules'));
+					}
+					return;
+				}
+				if (
+					String(args[0] || '').endsWith('scripts/setup.mjs') &&
+					options.env?.SATURDAY_SETUP_STAGING !== '1'
+				) {
+					// Run real live setup.mjs with --skip-dependencies --skip-build --skip-pdf so conflict handling is exercised end-to-end!
+					return defaultRun(cmd, args, options, hooks);
+				}
+				return makeStubBuildRun(f)(cmd, args, options, defaultRun, hooks);
+			}
+		});
+		const moveDone = operationStatus();
+		assert.equal(moveDone.status, 'complete', JSON.stringify(moveDone));
+		assert.equal(
+			await fs.readFile(prepared.path, 'utf8'),
+			'// custom user launcher edit\n',
+			'edited launcher file preserved during branch move'
+		);
+		assert.match(moveDone.warning || '', /unowned or edited/i, 'conflict reported in warning');
+
+		// 2. Restore owned launcher, then verify Uninstall publishes tombstone BEFORE removing launcher/targets
+		// and handles Windows sharing violation (EBUSY) with retry + partial-cleanup receipt!
+		await fs.rm(prepared.path, { force: true });
+		const restored = await prepareManagedMcpLauncher(getInstallation());
+		const desc2 = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		desc2.mcp_launcher = restored.metadata;
+		await fs.writeFile(f.descriptor, JSON.stringify(desc2, null, 2));
+
+		const uninstallOp1 = await queueOperation('uninstall', {
+			confirm: true,
+			delete_data: false,
+			spawnWorker: async () => process.pid
+		});
+		let rmAttempts = 0;
+		let tombstoneSeenBeforeRm = false;
+		await executeOperation(uninstallOp1.id, {
+			copySource,
+			run: () => {},
+			uninstallRetryDelaysMs: [10, 10],
+			rmFn: async (targetPath, opts) => {
+				rmAttempts += 1;
+				const liveDesc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+				if (liveDesc.uninstalled === true) tombstoneSeenBeforeRm = true;
+				if (targetPath === f.app) {
+					const err = new Error('Simulated Windows sharing violation');
+					err.code = 'EBUSY';
+					throw err;
+				}
+				return fs.rm(targetPath, opts);
+			}
+		});
+		assert.equal(
+			tombstoneSeenBeforeRm,
+			true,
+			'uninstall tombstone published before removing targets'
+		);
+		assert.equal(rmAttempts, 3, 'retried briefly on EBUSY sharing violation (initial + 2 retries)');
+		const partialOp = operationStatus();
+		assert.equal(partialOp.status, 'failed');
+		assert.equal(partialOp.error_code, 'FILE_IN_USE');
+		assert.match(partialOp.error, /Disconnect Saturday.*finish Uninstall/i);
+		const partialDesc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		assert.equal(partialDesc.uninstalled, true);
+		assert.equal(partialDesc.uninstall.status, 'partial');
+		assert.equal(partialDesc.uninstall.error_code, 'FILE_IN_USE');
+		assert.equal(
+			existsSync(managedMcpEntryPath(getInstallation())),
+			false,
+			'owned launcher unlinked'
+		);
+		assert.equal(existsSync(getInstallation().data_root), true, 'data retained by default');
+	} finally {
+		for (const k of Object.keys(process.env)) if (!(k in prior)) delete process.env[k];
+		Object.assign(process.env, prior);
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test('ordinary update preserves an edited mcp-entry.mjs with a warning instead of failing after publication, and uninstall tells the user what to do next', async () => {
+	const f = await fixture();
+	const prior = { ...process.env };
+	Object.assign(process.env, f.env);
+	try {
+		const { prepareManagedMcpLauncher } = await import('../src/lib/server/installation.js');
+		const installedSha = '1'.repeat(40);
+		const targetSha = '2'.repeat(40);
+		const desc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		desc.build = { id: `dev.${installedSha.slice(0, 12)}`, commit: installedSha, dirty: false };
+		const prepared = await prepareManagedMcpLauncher({ ...desc, descriptor_path: f.descriptor });
+		desc.mcp_launcher = prepared.metadata;
+		await fs.writeFile(f.descriptor, JSON.stringify(desc, null, 2));
+
+		// User edits mcp-entry.mjs manually (or retains an edited file from a prior branch move).
+		const customBytes = '// custom user-edited launcher preserved across ordinary update\n';
+		await fs.writeFile(prepared.path, customBytes);
+
+		const paths = operationPaths(getInstallation());
+		const fp = await codeFingerprint(f.app);
+		const checkId = randomUUID();
+		const target = {
+			kind: 'development',
+			ref: 'main',
+			commit: targetSha,
+			version: pkg.version,
+			available: true,
+			direction: 'ahead',
+			requirements: { ...pkg.saturday, strict_port_api: 1, mcp_launcher_api: 1 }
+		};
+		await fs.mkdir(paths.root, { recursive: true });
+		await fs.writeFile(
+			paths.check,
+			JSON.stringify({
+				format: 'saturday.update-check',
+				version: 1,
+				purpose: 'update',
+				id: checkId,
+				installation_id: desc.installation_id,
+				checked_at: new Date().toISOString(),
+				local: { dirty: false, fingerprint: fp },
+				target
+			})
+		);
+
+		const queued = await queueCheckedUpdate(
+			{ checkId, confirm: true },
+			{ spawnWorker: async () => process.pid }
+		);
+		await executeOperation(queued.id, {
+			downloadSource: async () => ({ source: f.app }),
+			copySource,
+			resolveTarget: async () => target,
+			onRun: async (cmd, args, options, defaultRun, hooks) => {
+				if (args[1] === 'ci' || (args[1] === 'run' && args[2] === 'build')) {
+					await fs.mkdir(join(options.cwd, 'build/mcp'), { recursive: true });
+					await fs.writeFile(join(options.cwd, 'build/index.js'), '// built\n');
+					if (!existsSync(join(options.cwd, 'node_modules'))) {
+						await fs.symlink(resolve('node_modules'), join(options.cwd, 'node_modules'));
+					}
+					return;
+				}
+				if (
+					String(args[0] || '').endsWith('scripts/setup.mjs') &&
+					options.env?.SATURDAY_SETUP_STAGING !== '1'
+				) {
+					return defaultRun(cmd, args, options, hooks);
+				}
+				return makeStubBuildRun(f)(cmd, args, options, defaultRun, hooks);
+			}
+		});
+
+		const done = operationStatus();
+		assert.equal(done.status, 'complete', JSON.stringify(done));
+		assert.equal(existsSync(paths.journal), false, 'publication journal cleared after commit');
+		assert.equal(
+			await fs.readFile(prepared.path, 'utf8'),
+			customBytes,
+			'edited mcp-entry.mjs preserved across ordinary update'
+		);
+		assert.match(done.warning || '', /unowned or edited/i, 'conflict surfaced in warning');
+		const updatedDesc = JSON.parse(await fs.readFile(f.descriptor, 'utf8'));
+		assert.equal(updatedDesc.setup?.mcp_launcher?.status, 'conflict');
+
+		// Uninstall preserves the edited launcher and tells the user the path and next step.
+		const uninstallOp = await queueOperation('uninstall', {
+			confirm: true,
+			delete_data: false,
+			spawnWorker: async () => process.pid
+		});
+		await executeOperation(uninstallOp.id, { copySource, run: () => {} });
+		const uninstallFailed = operationStatus();
+		assert.equal(uninstallFailed.status, 'failed');
+		assert.equal(
+			await fs.readFile(prepared.path, 'utf8'),
+			customBytes,
+			'uninstall preserved edited mcp-entry.mjs'
+		);
+		assert.ok(
+			uninstallFailed.error.includes(prepared.path),
+			`uninstall error names launcher path: ${uninstallFailed.error}`
+		);
+		assert.match(uninstallFailed.error, /Review, move, or remove .* then retry Uninstall/i);
+	} finally {
 		for (const k of Object.keys(process.env)) if (!(k in prior)) delete process.env[k];
 		Object.assign(process.env, prior);
 		await fs.rm(f.root, { recursive: true, force: true });

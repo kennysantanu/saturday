@@ -1076,7 +1076,13 @@ test('LAN Start validates owned server generation and cutover rechecks saved acc
 				ref: 'main',
 				commit: targetCommit,
 				available: true,
-				requirements: { strict_port_api: 1, installation_api: 1, access_api: 1, lan_api: 1 }
+				requirements: {
+					strict_port_api: 1,
+					mcp_launcher_api: 1,
+					installation_api: 1,
+					access_api: 1,
+					lan_api: 1
+				}
 			}
 		});
 
@@ -1116,6 +1122,7 @@ test('LAN Start validates owned server generation and cutover rechecks saved acc
 				access_api: 1,
 				lan_api: 1,
 				strict_port_api: 1,
+				mcp_launcher_api: 1,
 				node_minimum: '22.13.0',
 				storage: {
 					database: { format: 'saturday.database', minimumVersion: 1, currentVersion: 1 },

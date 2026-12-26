@@ -242,7 +242,7 @@ test('owned background server reuses, handles collisions, protects active work a
 					kind: 'development',
 					commit: 'e'.repeat(40),
 					available: true,
-					requirements: { strict_port_api: 1 },
+					requirements: { strict_port_api: 1, mcp_launcher_api: 1 },
 					url: 'https://example.invalid/commit'
 				}
 			})
@@ -287,7 +287,7 @@ test('owned background server reuses, handles collisions, protects active work a
 			const connectedHtml = await (await fetch(`${first.url}/settings`)).text();
 			assert.ok(connectedHtml.includes('Assistant connected'));
 			assert.ok(connectedHtml.includes('An assistant is connected to Saturday'));
-			assert.ok(connectedHtml.includes('disconnect your assistant automatically'));
+			assert.ok(connectedHtml.includes('resume automatically on the new build'));
 		} finally {
 			previewMcp.kill('SIGTERM');
 			await new Promise((res) => previewMcp.once('exit', res));

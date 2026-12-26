@@ -12,7 +12,7 @@ import {
 	existsSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -494,4 +494,278 @@ test('assistant CLI prepares both formats without modifying client files or data
 	);
 	assert.equal(refused.status, 1);
 	assert.equal(existsSync(join(root, 'not-authorized.json')), false);
+});
+
+test('managed launcher ownership: live vs staging/source setup, idempotence, one-shot upgrade, interrupted recovery, foreign/linked conflict, and pinned private vs external runtime', async () => {
+	const {
+		prepareManagedMcpLauncher,
+		managedMcpEntrySource,
+		legacyOneShotMcpEntrySource,
+		managedMcpEntryPath,
+		verifyManagedMcpEntryOwnership
+	} = await import('../src/lib/server/installation.js');
+	const { mkdirSync, statSync } = await import('node:fs');
+
+	// 1. Source setup does NOT install mcp-entry.mjs.
+	assert.equal(existsSync(join(root, 'source data ü', 'mcp-entry.mjs')), false);
+
+	// 2. Candidate staging (SATURDAY_SETUP_STAGING=1) skips installing mcp-entry.mjs.
+	const stagedTarget = join(root, 'staged managed ü');
+	const cleanBase = {
+		...process.env,
+		SATURDAY_PROJECT_ROOT: resolve('.'),
+		SATURDAY_DB_PATH: '',
+		SATURDAY_FILES_PATH: '',
+		SATURDAY_EXTENSION_STATE_PATH: '',
+		SATURDAY_EXTENSIONS_PATH: '',
+		SATURDAY_INSTALLATION_PATH: ''
+	};
+	const stagedRes = spawnSync(
+		process.execPath,
+		[
+			'scripts/setup.mjs',
+			'--managed',
+			'--root',
+			stagedTarget,
+			'--skip-dependencies',
+			'--skip-build',
+			'--skip-pdf',
+			'--json'
+		],
+		{ env: { ...cleanBase, SATURDAY_SETUP_STAGING: '1' }, encoding: 'utf8' }
+	);
+	assert.equal(stagedRes.status, 0, stagedRes.stderr + stagedRes.stdout);
+	assert.equal(existsSync(join(stagedTarget, 'mcp-entry.mjs')), false);
+
+	// 3. Live managed setup installs mcp-entry.mjs with Unicode + spaces, records mcp_launcher, and preserves bytes on repeat.
+	const liveTarget = join(root, 'live launcher ü');
+	const liveRes = spawnSync(
+		process.execPath,
+		[
+			'scripts/setup.mjs',
+			'--managed',
+			'--root',
+			liveTarget,
+			'--skip-dependencies',
+			'--skip-build',
+			'--skip-pdf',
+			'--json'
+		],
+		{ env: cleanBase, encoding: 'utf8' }
+	);
+	assert.equal(liveRes.status, 0, liveRes.stderr + liveRes.stdout);
+	const descPath = JSON.parse(liveRes.stdout).descriptor_path;
+	const desc1 = JSON.parse(readFileSync(descPath, 'utf8'));
+	const entryPath = managedMcpEntryPath({ ...desc1, descriptor_path: descPath });
+	assert.equal(existsSync(entryPath), true);
+	assert.equal(desc1.mcp_launcher.contract_version, 1);
+	assert.equal(desc1.mcp_launcher.node_path, process.execPath);
+	assert.match(desc1.mcp_launcher.entry_sha256, /^[a-f0-9]{64}$/);
+	const statBefore = statSync(entryPath);
+
+	// Repeated setup preserves exact matching bytes (same inode and mtime).
+	const repeat = await prepareManagedMcpLauncher({ ...desc1, descriptor_path: descPath });
+	assert.equal(repeat.changed, false);
+	const statAfter = statSync(entryPath);
+	assert.equal(statAfter.ino, statBefore.ino);
+	assert.equal(statAfter.mtimeMs, statBefore.mtimeMs);
+
+	// 4. Interrupted entry + descriptor publication recovers when exact expected template is on disk without mcp_launcher.
+	const descWithoutMeta = { ...desc1, descriptor_path: descPath };
+	delete descWithoutMeta.mcp_launcher;
+	const recovered = await prepareManagedMcpLauncher(descWithoutMeta);
+	assert.equal(recovered.changed, false);
+	assert.equal(recovered.metadata.entry_sha256, desc1.mcp_launcher.entry_sha256);
+
+	// 5. Recognizes and upgrades the exact earlier one-shot managed entry in place.
+	writeFileSync(entryPath, legacyOneShotMcpEntrySource(desc1.installation_id), { mode: 0o700 });
+	const upgraded = await prepareManagedMcpLauncher(descWithoutMeta);
+	assert.equal(upgraded.changed, true);
+	assert.equal(readFileSync(entryPath, 'utf8'), managedMcpEntrySource(desc1.installation_id));
+
+	// 6. Foreign/edited file and symlink are preserved and rejected with MCP_LAUNCHER_CONFLICT.
+	writeFileSync(entryPath, '// user edited launcher\n');
+	await assert.rejects(prepareManagedMcpLauncher({ ...desc1, descriptor_path: descPath }), {
+		code: 'MCP_LAUNCHER_CONFLICT'
+	});
+	assert.equal(readFileSync(entryPath, 'utf8'), '// user edited launcher\n');
+	unlinkSync(entryPath);
+	const outsideFile = join(root, 'outside-target.mjs');
+	writeFileSync(outsideFile, '// outside\n');
+	symlinkSync(outsideFile, entryPath);
+	await assert.rejects(prepareManagedMcpLauncher({ ...desc1, descriptor_path: descPath }), {
+		code: 'MCP_LAUNCHER_CONFLICT'
+	});
+	assert.throws(() => verifyManagedMcpEntryOwnership({ ...desc1, descriptor_path: descPath }), {
+		code: 'MCP_LAUNCHER_CONFLICT'
+	});
+	unlinkSync(entryPath);
+
+	// 7. Pinned private runtime ownership & retention vs newer descriptor node_path.
+	const osTag = process.platform === 'win32' ? 'win' : process.platform;
+	const rt1Root = join(liveTarget, 'runtime', `node-v24.0.0-${osTag}-${process.arch}`);
+	const rt2Root = join(liveTarget, 'runtime', `node-v24.1.0-${osTag}-${process.arch}`);
+	const rt1Node = join(rt1Root, process.platform === 'win32' ? 'node.exe' : 'bin/node');
+	const rt2Node = join(rt2Root, process.platform === 'win32' ? 'node.exe' : 'bin/node');
+	mkdirSync(join(rt1Root, 'bin'), { recursive: true });
+	mkdirSync(join(rt2Root, 'bin'), { recursive: true });
+	writeFileSync(rt1Node, '#!/bin/sh\n', { mode: 0o700 });
+	writeFileSync(rt2Node, '#!/bin/sh\n', { mode: 0o700 });
+	const privateConfig = {
+		...desc1,
+		descriptor_path: descPath,
+		runtime_owned: true,
+		runtime_root: rt2Root,
+		node_path: rt2Node,
+		runtime_history: [{ root: rt1Root, node_path: rt1Node, owned: true }],
+		mcp_launcher: {
+			contract_version: 1,
+			node_path: rt1Node,
+			entry_sha256: desc1.mcp_launcher.entry_sha256
+		}
+	};
+	const preparedPrivate = await prepareManagedMcpLauncher(privateConfig);
+	assert.equal(preparedPrivate.metadata.node_path, rt1Node, 'keeps initially pinned private Node');
+	const cfgOut = assistantConfiguration(privateConfig);
+	assert.equal(cfgOut.entry.command, rt1Node, 'assistantConfiguration emits pinned Node');
+	assert.deepEqual(cfgOut.entry.args, [entryPath]);
+	assert.equal(cfgOut.entry.env, undefined);
+	assert.ok(!cfgOut.toml.includes('[mcp_servers.saturday.env]'));
+
+	// 8. Tampered external pin on a private-only install (no external runtime_history) is rejected.
+	const tamperedPrivate = {
+		...privateConfig,
+		runtime_history: [],
+		mcp_launcher: {
+			contract_version: 1,
+			node_path: process.execPath,
+			entry_sha256: desc1.mcp_launcher.entry_sha256
+		}
+	};
+	await assert.rejects(
+		prepareManagedMcpLauncher(tamperedPrivate),
+		/does not match this installation’s owned runtime set/i
+	);
+
+	// 9. External-to-private runtime transition through real live scripts/setup.mjs accepts
+	// the still-valid external pin recorded in runtime_history.
+	const extToPrivTarget = join(root, 'ext-to-private');
+	const extInitRes = spawnSync(
+		process.execPath,
+		[
+			'scripts/setup.mjs',
+			'--managed',
+			'--root',
+			extToPrivTarget,
+			'--skip-dependencies',
+			'--skip-build',
+			'--skip-pdf',
+			'--json'
+		],
+		{ env: cleanBase, encoding: 'utf8' }
+	);
+	assert.equal(extInitRes.status, 0, extInitRes.stderr + extInitRes.stdout);
+	const extDescPath = JSON.parse(extInitRes.stdout).descriptor_path;
+	const extDesc = JSON.parse(readFileSync(extDescPath, 'utf8'));
+	assert.equal(extDesc.runtime_owned, false);
+	assert.equal(extDesc.mcp_launcher.node_path, process.execPath);
+
+	const privRtRoot = join(extToPrivTarget, 'runtime', `node-v24.2.0-${osTag}-${process.arch}`);
+	const privRtNode = join(privRtRoot, process.platform === 'win32' ? 'node.exe' : 'bin/node');
+	mkdirSync(dirname(privRtNode), { recursive: true });
+	writeFileSync(privRtNode, '#!/bin/sh\n', { mode: 0o700 });
+	const transitionedDesc = {
+		...extDesc,
+		runtime_owned: true,
+		runtime_root: privRtRoot,
+		node_path: privRtNode,
+		runtime_history: [{ root: extDesc.runtime_root, node_path: extDesc.node_path, owned: false }]
+	};
+	writeFileSync(extDescPath, JSON.stringify(transitionedDesc, null, 2));
+	const liveTransitionRes = spawnSync(
+		process.execPath,
+		['scripts/setup.mjs', '--skip-dependencies', '--skip-build', '--skip-pdf', '--json'],
+		{ env: { ...cleanBase, SATURDAY_INSTALLATION_PATH: extDescPath }, encoding: 'utf8' }
+	);
+	assert.equal(liveTransitionRes.status, 0, liveTransitionRes.stderr + liveTransitionRes.stdout);
+	const afterTransitionDesc = JSON.parse(readFileSync(extDescPath, 'utf8'));
+	assert.equal(afterTransitionDesc.runtime_owned, true);
+	assert.equal(afterTransitionDesc.node_path, privRtNode);
+	assert.equal(
+		afterTransitionDesc.mcp_launcher.node_path,
+		process.execPath,
+		'external-to-private live setup preserves still-valid external pin'
+	);
+	assert.equal(
+		assistantConfiguration({ ...afterTransitionDesc, descriptor_path: extDescPath }).entry.command,
+		process.execPath
+	);
+
+	// 10. Missing external Node recovery:
+	// (a) Dead external pin with valid current private Node -> assistantConfiguration emits live Node,
+	// and live setup re-pins mcp_launcher.node_path and reports configuration_changed: true.
+	const missingExternalNode = join(root, 'removed-external-node', 'bin', 'node');
+	const missingPinDesc = {
+		...afterTransitionDesc,
+		runtime_history: [
+			{ root: join(root, 'removed-external-node'), node_path: missingExternalNode, owned: false }
+		],
+		mcp_launcher: {
+			...afterTransitionDesc.mcp_launcher,
+			node_path: missingExternalNode
+		}
+	};
+	writeFileSync(extDescPath, JSON.stringify(missingPinDesc, null, 2));
+	assert.equal(
+		assistantConfiguration({ ...missingPinDesc, descriptor_path: extDescPath }).entry.command,
+		privRtNode,
+		'assistantConfiguration falls back to validated current Node when external pin is missing'
+	);
+	const repinPrivateRes = spawnSync(
+		process.execPath,
+		['scripts/setup.mjs', '--skip-dependencies', '--skip-build', '--skip-pdf', '--json'],
+		{ env: { ...cleanBase, SATURDAY_INSTALLATION_PATH: extDescPath }, encoding: 'utf8' }
+	);
+	assert.equal(repinPrivateRes.status, 0, repinPrivateRes.stderr + repinPrivateRes.stdout);
+	const repinPrivateJson = JSON.parse(repinPrivateRes.stdout);
+	assert.equal(repinPrivateJson.configuration_changed, true);
+	assert.equal(repinPrivateJson.steps.mcp_launcher.repinned, true);
+	const afterRepinPrivate = JSON.parse(readFileSync(extDescPath, 'utf8'));
+	assert.equal(afterRepinPrivate.mcp_launcher.node_path, privRtNode);
+
+	// (b) External install where both node_path and mcp_launcher.node_path disappeared ->
+	// rerunning live setup with a valid Node recovers both and records old path in runtime_history.
+	const missingBothDesc = {
+		...extDesc,
+		runtime_owned: false,
+		runtime_root: join(root, 'removed-external-node'),
+		node_path: missingExternalNode,
+		runtime_history: [],
+		mcp_launcher: {
+			...extDesc.mcp_launcher,
+			node_path: missingExternalNode
+		}
+	};
+	writeFileSync(extDescPath, JSON.stringify(missingBothDesc, null, 2));
+	const recoverExtRes = spawnSync(
+		process.execPath,
+		['scripts/setup.mjs', '--skip-dependencies', '--skip-build', '--skip-pdf', '--json'],
+		{ env: { ...cleanBase, SATURDAY_INSTALLATION_PATH: extDescPath }, encoding: 'utf8' }
+	);
+	assert.equal(recoverExtRes.status, 0, recoverExtRes.stderr + recoverExtRes.stdout);
+	const recoverExtJson = JSON.parse(recoverExtRes.stdout);
+	assert.equal(recoverExtJson.configuration_changed, true);
+	const afterRecoverExt = JSON.parse(readFileSync(extDescPath, 'utf8'));
+	assert.equal(afterRecoverExt.node_path, process.execPath);
+	assert.equal(afterRecoverExt.mcp_launcher.node_path, process.execPath);
+	assert.ok(
+		afterRecoverExt.runtime_history.some(
+			(r) => r.node_path === missingExternalNode && r.owned === false
+		),
+		'records removed external Node in runtime_history for client config cleanup'
+	);
+	assert.equal(
+		assistantConfiguration({ ...afterRecoverExt, descriptor_path: extDescPath }).entry.command,
+		process.execPath
+	);
 });
