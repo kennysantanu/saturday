@@ -660,12 +660,13 @@ test('operation cleanup removes disposable folders, keeps the newest previous bu
 	}
 });
 
-test('connected assistants are refused before staging and failed updates leave terminal state without staging', async () => {
+test('early refusal before staging for legacy, old v2 without drain_api, unverified, and unmanaged web leases', async () => {
 	const f = await fixture(),
 		prior = { ...process.env },
 		client = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
 	Object.assign(process.env, f.env);
-	let liveMcp;
+	let oldMcp;
+	let unmanagedWeb;
 	try {
 		await new Promise((r) => client.once('spawn', r));
 		const config = getInstallation(),
@@ -683,55 +684,6 @@ test('connected assistants are refused before staging and failed updates leave t
 			JSON.stringify({ pid: client.pid, role: 'mcp' })
 		);
 		assert.equal(await connectedClients(config), 1, 'legacy MCP leases still count conservatively');
-		// Stale v2 lease for an unrelated live PID with a refused endpoint is ignored.
-		const probe = createServer();
-		await new Promise((r) => probe.listen(0, '127.0.0.1', r));
-		const refusedPort = probe.address().port;
-		await new Promise((r) => probe.close(r));
-		await fs.writeFile(
-			join(leases, `${client.pid}.json`),
-			JSON.stringify({
-				pid: client.pid,
-				role: 'mcp',
-				lease_version: 2,
-				instance_id: randomUUID(),
-				secret: randomBytes(32).toString('hex'),
-				identity_port: refusedPort
-			})
-		);
-		assert.equal(
-			await connectedClients(config),
-			0,
-			'stale v2 lease for unrelated live PID is ignored'
-		);
-		assert.ok(existsSync(join(leases, `${client.pid}.json`)), 'reader does not delete stale lease');
-
-		// Owned child runtime with a genuine v2 lease blocks update and repair even with aged mtime.
-		const leaseModuleUrl = new URL('../src/lib/server/process-leases.js', import.meta.url).href;
-		liveMcp = spawn(
-			process.execPath,
-			[
-				'--input-type=module',
-				'-e',
-				`import { registerProcessLease } from ${JSON.stringify(leaseModuleUrl)}; process.on('SIGTERM', () => process.exit(143)); await registerProcessLease(JSON.parse(process.argv[1]), 'mcp'); process.stdout.write('ready\\n'); setInterval(() => {}, 60000);`,
-				JSON.stringify(config)
-			],
-			{ stdio: ['ignore', 'pipe', 'pipe'] }
-		);
-		await new Promise((res, rej) => {
-			let out = '';
-			let err = '';
-			liveMcp.stderr.on('data', (c) => (err += c));
-			liveMcp.stdout.on('data', (c) => {
-				out += c;
-				if (out.includes('ready\n')) res();
-			});
-			liveMcp.once('exit', (code) => rej(new Error(`child exited (${code}): ${err}`)));
-		});
-		const liveLeasePath = join(leases, `${liveMcp.pid}.json`);
-		const oldTime = new Date(Date.now() - 48 * 3600 * 1000);
-		await fs.utimes(liveLeasePath, oldTime, oldTime);
-		assert.equal(await connectedClients(config), 1);
 
 		const target = {
 				kind: 'development',
@@ -754,19 +706,330 @@ test('connected assistants are refused before staging and failed updates leave t
 				target
 			})
 		);
+
+		// 1. Legacy MCP lease blocks queueCheckedUpdate before staging.
 		await assert.rejects(
-			queueOperation('update', { check_id: checkId, confirm: true }),
-			/assistant is connected/
+			queueOperation('update', { check_id: checkId, confirm: true, wait_for_disconnect: true }),
+			{ code: 'OLD_RUNTIME_CONNECTED' }
+		);
+		// Legacy web lease also blocks ordinary update preflight (no v2 identity endpoint).
+		await fs.writeFile(
+			join(leases, `${client.pid}.json`),
+			JSON.stringify({ pid: client.pid, role: 'web' })
+		);
+		await assert.rejects(
+			queueOperation('update', { check_id: checkId, confirm: true, wait_for_disconnect: true }),
+			{ code: 'OLD_RUNTIME_CONNECTED' }
+		);
+
+		// 2. Unverified/malformed lease blocks before staging.
+		await fs.writeFile(join(leases, `${client.pid}.json`), '{malformed');
+		await assert.rejects(
+			queueOperation('update', { check_id: checkId, confirm: true, wait_for_disconnect: true }),
+			{ code: 'UNVERIFIED_RUNTIME' }
+		);
+
+		// 3. Stale v2 lease for an unrelated live PID with a refused endpoint is ignored.
+		const probe = createServer();
+		await new Promise((r) => probe.listen(0, '127.0.0.1', r));
+		const refusedPort = probe.address().port;
+		await new Promise((r) => probe.close(r));
+		await fs.writeFile(
+			join(leases, `${client.pid}.json`),
+			JSON.stringify({
+				pid: client.pid,
+				role: 'mcp',
+				lease_version: 2,
+				instance_id: randomUUID(),
+				secret: randomBytes(32).toString('hex'),
+				identity_port: refusedPort
+			})
+		);
+		assert.equal(
+			await connectedClients(config),
+			0,
+			'stale v2 lease for unrelated live PID is ignored'
+		);
+		assert.ok(existsSync(join(leases, `${client.pid}.json`)), 'reader does not delete stale lease');
+
+		// 4. Old v2 MCP runtime without drain_api: 1 blocks update and repair even with aged mtime.
+		const leaseModuleUrl = new URL('../src/lib/server/process-leases.js', import.meta.url).href;
+		oldMcp = spawn(
+			process.execPath,
+			[
+				'--input-type=module',
+				'-e',
+				`import { registerProcessLease } from ${JSON.stringify(leaseModuleUrl)}; process.on('SIGTERM', () => process.exit(143)); await registerProcessLease(JSON.parse(process.argv[1]), 'mcp'); process.stdout.write('ready\\n'); setInterval(() => {}, 60000);`,
+				JSON.stringify(config)
+			],
+			{ stdio: ['ignore', 'pipe', 'pipe'] }
+		);
+		await new Promise((res, rej) => {
+			let out = '';
+			let err = '';
+			oldMcp.stderr.on('data', (c) => (err += c));
+			oldMcp.stdout.on('data', (c) => {
+				out += c;
+				if (out.includes('ready\n')) res();
+			});
+			oldMcp.once('exit', (code) => rej(new Error(`child exited (${code}): ${err}`)));
+		});
+		const oldLeasePath = join(leases, `${oldMcp.pid}.json`);
+		const oldTime = new Date(Date.now() - 48 * 3600 * 1000);
+		await fs.utimes(oldLeasePath, oldTime, oldTime);
+		assert.equal(await connectedClients(config), 1);
+		await assert.rejects(
+			queueOperation('update', { check_id: checkId, confirm: true, wait_for_disconnect: true }),
+			(err) =>
+				err.code === 'OLD_RUNTIME_CONNECTED' &&
+				/without cooperative update support/.test(err.message)
 		);
 		await assert.rejects(queueOperation('repair', {}), /assistant is connected.*then repair/);
 		assert.equal(operationStatus(), null, 'nothing was queued');
 
-		liveMcp.kill('SIGTERM');
-		await new Promise((r) => liveMcp.once('exit', r));
-		assert.equal(existsSync(liveLeasePath), false, 'child exit removes genuine v2 lease');
-		await fs.rm(join(leases, `${client.pid}.json`));
-		assert.equal(await connectedClients(config), 0);
+		// executeOperation also rechecks preflight BEFORE downloading/staging.
+		const prestageId = randomUUID();
+		let downloadCalled = false;
+		await fs.writeFile(
+			paths.status,
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: prestageId,
+				installation_id: config.installation_id,
+				pid: process.pid,
+				operation: 'update',
+				status: 'queued',
+				config,
+				selected: { local: { fingerprint }, target },
+				started_at: new Date().toISOString(),
+				log: join(paths.root, 'prestage-old.log')
+			})
+		);
+		await executeOperation(prestageId, {
+			copySource,
+			downloadSource: async () => {
+				downloadCalled = true;
+				return { source: f.app };
+			},
+			run: () => {},
+			resolveTarget: async () => target
+		});
+		assert.equal(downloadCalled, false, 'preflight in executeOperation refuses before staging');
+		assert.equal(operationStatus().error_code, 'OLD_RUNTIME_CONNECTED');
 
+		oldMcp.kill('SIGTERM');
+		await new Promise((r) => oldMcp.once('exit', r));
+		assert.equal(existsSync(oldLeasePath), false, 'child exit removes genuine v2 lease');
+
+		// 5. Unmanaged web runtime blocks before staging.
+		unmanagedWeb = spawn(
+			process.execPath,
+			[
+				'--input-type=module',
+				'-e',
+				`import { registerProcessLease } from ${JSON.stringify(leaseModuleUrl)}; process.on('SIGTERM', () => process.exit(143)); await registerProcessLease(JSON.parse(process.argv[1]), 'web'); process.stdout.write('ready\\n'); setInterval(() => {}, 60000);`,
+				JSON.stringify(config)
+			],
+			{ stdio: ['ignore', 'pipe', 'pipe'] }
+		);
+		await new Promise((res, rej) => {
+			let out = '';
+			let err = '';
+			unmanagedWeb.stderr.on('data', (c) => (err += c));
+			unmanagedWeb.stdout.on('data', (c) => {
+				out += c;
+				if (out.includes('ready\n')) res();
+			});
+			unmanagedWeb.once('exit', (code) => rej(new Error(`child exited (${code}): ${err}`)));
+		});
+		await assert.rejects(
+			queueOperation('update', { check_id: checkId, confirm: true, wait_for_disconnect: true }),
+			{ code: 'UNMANAGED_WEB_RUNTIME' }
+		);
+		unmanagedWeb.kill('SIGTERM');
+		await new Promise((r) => unmanagedWeb.once('exit', r));
+		await fs.rm(join(leases, `${client.pid}.json`), { force: true });
+		assert.equal(await connectedClients(config), 0);
+	} finally {
+		if (oldMcp && oldMcp.exitCode === null) oldMcp.kill('SIGKILL');
+		if (unmanagedWeb && unmanagedWeb.exitCode === null) unmanagedWeb.kill('SIGKILL');
+		client.kill();
+		for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+		Object.assign(process.env, prior);
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test('capable drain_api: 1 runtime proceeds through fence, quiet ack, cooperative retirement, and update completion', async () => {
+	const f = await fixture(),
+		prior = { ...process.env };
+	Object.assign(process.env, f.env);
+	let capableMcp;
+	try {
+		const config = getInstallation(),
+			paths = operationPaths(),
+			fingerprint = await codeFingerprint(f.app),
+			targetCommit = 'd'.repeat(40),
+			checkId = randomUUID();
+		const target = {
+			kind: 'development',
+			ref: 'main',
+			commit: targetCommit,
+			version: pkg.version,
+			available: true,
+			direction: 'ahead',
+			requirements: { ...pkg.saturday, strict_port_api: 1 }
+		};
+		await fs.mkdir(paths.root, { recursive: true });
+		await fs.writeFile(
+			paths.check,
+			JSON.stringify({
+				format: 'saturday.update-check',
+				version: 1,
+				purpose: 'update',
+				id: checkId,
+				installation_id: config.installation_id,
+				checked_at: new Date().toISOString(),
+				local: { dirty: false, fingerprint },
+				target
+			})
+		);
+
+		// Spawn a capable drain_api: 1 runtime that watches maintenance.json, acks quiet, and exits cleanly on exit phase.
+		const leaseModuleUrl = new URL('../src/lib/server/process-leases.js', import.meta.url).href;
+		const installModuleUrl = new URL('../src/lib/server/installation.js', import.meta.url).href;
+		const script = `
+			import { existsSync, readFileSync } from 'node:fs';
+			import { join } from 'node:path';
+			import { registerProcessLease, releaseProcessLease } from ${JSON.stringify(leaseModuleUrl)};
+			import { atomicJson } from ${JSON.stringify(installModuleUrl)};
+			const config = JSON.parse(process.argv[1]);
+			const lease = await registerProcessLease(config, 'mcp', { drainApi: 1 });
+			process.stdout.write(JSON.stringify(lease) + '\\n');
+			const maintPath = join(config.data_root, 'server.state', 'maintenance.json');
+			let ackedToken = null;
+			const timer = setInterval(async () => {
+				if (!existsSync(maintPath)) return;
+				let m;
+				try { m = JSON.parse(readFileSync(maintPath, 'utf8')); } catch { return; }
+				try { process.kill(m.pid, 0); } catch { return; }
+				if (m.phase === 'drain' && ackedToken !== m.token) {
+					ackedToken = m.token;
+					await atomicJson(join(config.data_root, 'server.state', 'drain', m.operation_id, lease.instance_id + '.json'), {
+						format: 'saturday.drain-ack',
+						version: 1,
+						installation_id: config.installation_id,
+						operation_id: m.operation_id,
+						fence_token: m.token,
+						fence_pid: m.pid,
+						pid: lease.pid,
+						instance_id: lease.instance_id,
+						state: 'quiet',
+						acknowledged_at: new Date().toISOString()
+					});
+				} else if (m.phase === 'exit' && Array.isArray(m.retire_instances) && m.retire_instances.some((t) => t.pid === lease.pid && t.instance_id === lease.instance_id)) {
+					clearInterval(timer);
+					await releaseProcessLease(config);
+					process.exit(0);
+				}
+			}, 40);
+		`;
+		capableMcp = spawn(
+			process.execPath,
+			['--input-type=module', '-e', script, JSON.stringify(config)],
+			{
+				stdio: ['ignore', 'pipe', 'pipe']
+			}
+		);
+		const leaseInfo = await new Promise((res, rej) => {
+			let out = '';
+			let err = '';
+			capableMcp.stderr.on('data', (c) => (err += c));
+			capableMcp.stdout.on('data', (c) => {
+				out += c;
+				const nl = out.indexOf('\n');
+				if (nl !== -1) res(JSON.parse(out.slice(0, nl)));
+			});
+			capableMcp.once('exit', (code) => {
+				if (!out.includes('\n')) rej(new Error(`capable child exited early (${code}): ${err}`));
+			});
+		});
+
+		// Admission accepts the capable runtime; strict Repair still refuses it!
+		await assert.rejects(queueOperation('repair', {}), /assistant is connected.*then repair/);
+		const queued = await queueCheckedUpdate(
+			{ checkId, confirm: true },
+			{ spawnWorker: async () => process.pid }
+		);
+		assert.equal(queued.status, 'queued');
+
+		const exitPromise = new Promise((res) => capableMcp.once('exit', (code) => res(code)));
+		let observedFenceBeforeBackup = null;
+		let observedFenceAfterPromote = null;
+		await executeOperation(queued.id, {
+			downloadSource: async () => ({ source: f.app }),
+			copySource,
+			resolveTarget: async () => target,
+			onRun: makeStubBuildRun(f),
+			onBeforeBackup: async () => {
+				observedFenceBeforeBackup = JSON.parse(
+					await fs.readFile(serverPaths().maintenance, 'utf8')
+				);
+			},
+			renameFn: async (from, to) => {
+				if (!observedFenceAfterPromote) {
+					observedFenceAfterPromote = JSON.parse(
+						await fs.readFile(serverPaths().maintenance, 'utf8')
+					);
+				}
+				return fs.rename(from, to);
+			}
+		});
+
+		const done = operationStatus();
+		assert.equal(done.status, 'complete', JSON.stringify(done));
+		assert.equal(await exitPromise, 0, 'capable runtime retired cleanly with exit code 0');
+		assert.equal(existsSync(leaseInfo.path), false, 'retired runtime removed its lease');
+		assert.equal(
+			observedFenceBeforeBackup.persistent,
+			false,
+			'fence stays non-persistent through backup'
+		);
+		assert.equal(
+			observedFenceAfterPromote.persistent,
+			true,
+			'fence promoted to persistent before first rename'
+		);
+		assert.equal(
+			observedFenceAfterPromote.token,
+			observedFenceBeforeBackup.token,
+			'same token promoted atomically to persistent'
+		);
+		assert.equal(existsSync(serverPaths().maintenance), false, 'fence released after commit');
+	} finally {
+		if (capableMcp && capableMcp.exitCode === null) capableMcp.kill('SIGKILL');
+		for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+		Object.assign(process.env, prior);
+		await fs.rm(f.root, { recursive: true, force: true });
+	}
+});
+
+test('failed updates leave terminal state without staging and preserve installed code', async () => {
+	const f = await fixture(),
+		prior = { ...process.env };
+	Object.assign(process.env, f.env);
+	try {
+		const config = getInstallation(),
+			paths = operationPaths(),
+			fingerprint = await codeFingerprint(f.app),
+			target = {
+				kind: 'development',
+				commit: 'd'.repeat(40),
+				available: true,
+				requirements: { strict_port_api: 1 }
+			};
+		await fs.mkdir(paths.root, { recursive: true });
 		const id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 		await fs.writeFile(
 			paths.status,
@@ -800,8 +1063,6 @@ test('connected assistants are refused before staging and failed updates leave t
 		assert.equal(existsSync(join(paths.root, `work-${id}`)), false, 'staging is removed');
 		assert.ok(existsSync(f.app), 'installed code is untouched');
 	} finally {
-		if (liveMcp && liveMcp.exitCode === null) liveMcp.kill('SIGKILL');
-		client.kill();
 		for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
 		Object.assign(process.env, prior);
 		await fs.rm(f.root, { recursive: true, force: true });
@@ -846,12 +1107,14 @@ test('a main build moves to releases only when the release is a step forward', a
 	}
 });
 
-test('assistantConnectionNotice distinguishes verified MCP leases from unverified unknown/legacy evidence', async () => {
+test('assistantConnectionNotice distinguishes capable MCP, old v2, legacy, unmanaged web and unverified leases', async () => {
 	const f = await fixture(),
 		prior = { ...process.env },
 		sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
 	Object.assign(process.env, f.env);
 	let liveMcp;
+	let oldMcp;
+	let unmanagedWeb;
 	try {
 		await new Promise((r) => sleeper.once('spawn', r));
 		const config = getInstallation();
@@ -859,70 +1122,100 @@ test('assistantConnectionNotice distinguishes verified MCP leases from unverifie
 		await fs.mkdir(leases, { recursive: true });
 
 		// 1. No leases -> not connected
-		assert.deepEqual(await assistantConnectionNotice(config), {
-			connected: false,
-			verified: false,
-			blocking: [],
-			notice: null
-		});
+		const emptyRes = await assistantConnectionNotice(config);
+		assert.equal(emptyRes.connected, false);
+		assert.equal(emptyRes.verified, false);
+		assert.equal(emptyRes.capable, false);
+		assert.equal(emptyRes.blockedKind, null);
+		assert.deepEqual(emptyRes.blocking, []);
+		assert.equal(emptyRes.notice, null);
 
-		// 2. Unknown-only evidence -> connected stays true (blocking), wording says could not verify and names PID/path
+		// 2. Unknown-only evidence -> unverified blocker naming PID/path
 		const unknownPath = join(leases, `${sleeper.pid}.json`);
 		await fs.writeFile(unknownPath, '{malformed');
 		const unknownRes = await assistantConnectionNotice(config);
 		assert.equal(unknownRes.connected, true);
 		assert.equal(unknownRes.verified, false);
+		assert.equal(unknownRes.blockedKind, 'unverified');
 		assert.match(unknownRes.notice.title, /unverified/i);
 		assert.match(unknownRes.notice.message, /could not verify/i);
 		assert.equal(unknownRes.notice.message.includes(String(sleeper.pid)), true);
 		assert.equal(unknownRes.notice.message.includes(unknownPath), true);
-		assert.equal(unknownRes.notice.message.includes('An assistant is connected'), false);
 
-		// 3. Legacy-only evidence -> connected stays true (blocking), wording says could not verify and names PID/path
+		// 3. Legacy-only evidence -> old_runtime blocker naming PID/path
 		await fs.writeFile(unknownPath, JSON.stringify({ pid: sleeper.pid, role: 'mcp' }));
 		const legacyRes = await assistantConnectionNotice(config);
 		assert.equal(legacyRes.connected, true);
 		assert.equal(legacyRes.verified, false);
-		assert.match(legacyRes.notice.message, /could not verify/i);
+		assert.equal(legacyRes.blockedKind, 'old_runtime');
+		assert.match(legacyRes.notice.title, /older/i);
 		assert.equal(legacyRes.notice.message.includes(String(sleeper.pid)), true);
 		assert.equal(legacyRes.notice.message.includes(unknownPath), true);
 		await fs.rm(unknownPath);
 
-		// 4. Genuine MCP lease -> produces the "connected" wording
 		const leaseModuleUrl = new URL('../src/lib/server/process-leases.js', import.meta.url).href;
-		liveMcp = spawn(
-			process.execPath,
-			[
-				'--input-type=module',
-				'-e',
-				`import { registerProcessLease } from ${JSON.stringify(leaseModuleUrl)}; process.on('SIGTERM', () => process.exit(143)); await registerProcessLease(JSON.parse(process.argv[1]), 'mcp'); process.stdout.write('ready\\n'); setInterval(() => {}, 60000);`,
-				JSON.stringify(config)
-			],
-			{ stdio: ['ignore', 'pipe', 'pipe'] }
-		);
-		await new Promise((res, rej) => {
-			let out = '';
-			let err = '';
-			liveMcp.stderr.on('data', (c) => (err += c));
-			liveMcp.stdout.on('data', (c) => {
-				out += c;
-				if (out.includes('ready\n')) res();
+		const spawnLease = (role, opts) => {
+			const child = spawn(
+				process.execPath,
+				[
+					'--input-type=module',
+					'-e',
+					`import { registerProcessLease } from ${JSON.stringify(leaseModuleUrl)}; process.on('SIGTERM', () => process.exit(143)); await registerProcessLease(JSON.parse(process.argv[1]), process.argv[2], JSON.parse(process.argv[3])); process.stdout.write('ready\\n'); setInterval(() => {}, 60000);`,
+					JSON.stringify(config),
+					role,
+					JSON.stringify(opts)
+				],
+				{ stdio: ['ignore', 'pipe', 'pipe'] }
+			);
+			return new Promise((res, rej) => {
+				let out = '';
+				let err = '';
+				child.stderr.on('data', (c) => (err += c));
+				child.stdout.on('data', (c) => {
+					out += c;
+					if (out.includes('ready\n')) res(child);
+				});
+				child.once('exit', (code) => rej(new Error(`child exited (${code}): ${err}`)));
 			});
-			liveMcp.once('exit', (code) => rej(new Error(`child exited (${code}): ${err}`)));
-		});
+		};
+
+		// 4. Old v2 MCP lease (no drain_api) -> old_runtime blocker
+		oldMcp = await spawnLease('mcp', {});
+		const oldRes = await assistantConnectionNotice(config);
+		assert.equal(oldRes.connected, true);
+		assert.equal(oldRes.verified, false);
+		assert.equal(oldRes.blockedKind, 'old_runtime');
+		assert.match(oldRes.notice.message, /without cooperative update support/i);
+		oldMcp.kill('SIGTERM');
+		await new Promise((r) => oldMcp.once('exit', r));
+		oldMcp = null;
+
+		// 5. Unmanaged web lease -> unmanaged_web blocker
+		unmanagedWeb = await spawnLease('web', {});
+		const webRes = await assistantConnectionNotice(config);
+		assert.equal(webRes.connected, true);
+		assert.equal(webRes.verified, false);
+		assert.equal(webRes.blockedKind, 'unmanaged_web');
+		assert.match(webRes.notice.title, /unmanaged/i);
+		unmanagedWeb.kill('SIGTERM');
+		await new Promise((r) => unmanagedWeb.once('exit', r));
+		unmanagedWeb = null;
+
+		// 6. Genuine drain_api: 1 MCP lease -> verified, capable, cooperative drain notice
+		liveMcp = await spawnLease('mcp', { drainApi: 1 });
 		const genuineRes = await assistantConnectionNotice(config);
 		assert.equal(genuineRes.connected, true);
 		assert.equal(genuineRes.verified, true);
+		assert.equal(genuineRes.capable, true);
+		assert.equal(genuineRes.blockedKind, null);
 		assert.equal(genuineRes.notice.title, 'Assistant connected');
-		assert.match(genuineRes.notice.message, /An assistant is connected to Saturday/);
+		assert.match(genuineRes.notice.message, /disconnect your assistant automatically/i);
 	} finally {
-		if (liveMcp && liveMcp.exitCode === null && liveMcp.signalCode === null) {
-			liveMcp.kill('SIGKILL');
-			await new Promise((r) => liveMcp.once('exit', r));
-		}
-		if (sleeper.exitCode === null && sleeper.signalCode === null) {
-			sleeper.kill('SIGKILL');
-			await new Promise((r) => sleeper.once('exit', r));
+		for (const child of [liveMcp, oldMcp, unmanagedWeb, sleeper]) {
+			if (child && child.exitCode === null && child.signalCode === null) {
+				child.kill('SIGKILL');
+				await new Promise((r) => child.once('exit', r));
+			}
 		}
 		for (const k of Object.keys(process.env)) if (!(k in prior)) delete process.env[k];
 		Object.assign(process.env, prior);
@@ -3558,7 +3851,10 @@ test('failure-path restart after old UI stops and publication is proven unchange
 			});
 			await new Promise((r) => fakeSupervisor.once('spawn', r));
 			fakeControl = createHttp((req, res) => {
-				if (req.url === '/control' && req.headers.authorization === `Bearer ${token}`) {
+				if (
+					(req.url === '/control' || req.url === '/stop-for-update') &&
+					req.headers.authorization === `Bearer ${token}`
+				) {
 					res.writeHead(202, { 'content-type': 'application/json' });
 					res.end(JSON.stringify({ accepted: true }));
 					fakeSupervisor.kill('SIGTERM');

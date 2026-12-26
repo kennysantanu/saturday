@@ -33,6 +33,8 @@ export {
 	queueCheckedUpdate,
 	retryUpdateStart,
 	queueBranchSwitch,
+	inspectUpdatePreflightLeases,
+	formatPreflightBlockError,
 	blockingClientLeases,
 	formatAssistantConnectionNotice,
 	assistantConnectionNotice,

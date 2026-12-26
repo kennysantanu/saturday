@@ -269,9 +269,9 @@ export async function setExtensionState(id, enabled, { remove = false } = {}) {
 		return entry;
 	});
 }
-export async function registerExtensionRuntime(role = 'mcp') {
+export async function registerExtensionRuntime(role = 'mcp', options = {}) {
 	extensionPaths();
-	return withServerActivity(() => registerProcessLease(getInstallation(), role));
+	return withServerActivity(() => registerProcessLease(getInstallation(), role, options));
 }
 // Access maintenance must also refuse an independently launched development/preview UI.
 export async function assertWebRuntimeStopped(options = {}) {

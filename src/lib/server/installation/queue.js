@@ -12,7 +12,7 @@ import {
 } from '../installation.js';
 import { inspectProcessLeases, formatLeaseDiagnostic } from '../process-leases.js';
 import { readAccessSettings } from '../access-settings.js';
-import { serverSummary, startServer } from '../server-lifecycle.js';
+import { probeDetails, readServerRecord, serverSummary, startServer } from '../server-lifecycle.js';
 import {
 	SHA_RE,
 	branchError,
@@ -280,21 +280,9 @@ export async function queueCheckedUpdate(
 					'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
 				);
 		}
-		if (!waitForDisconnect) {
-			const blocking = await blockingClientLeases(config);
-			if (blocking.length) {
-				const hasGenuine = blocking.some((entry) => entry.status === 'genuine');
-				const extra = blocking
-					.filter((entry) => entry.status === 'legacy' || entry.status === 'unknown')
-					.map(formatLeaseDiagnostic)
-					.join(' ');
-				const lead = hasGenuine
-					? 'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday, then update.'
-					: 'Could not verify whether an assistant is connected to Saturday. Resolve the process lease below before trying to update.';
-				throw Object.assign(new Error(`${lead}${extra ? ` ${extra}` : ''}`), {
-					code: 'MCP_CONNECTED'
-				});
-			}
+		const preflight = await inspectUpdatePreflightLeases(config);
+		if (!preflight.ok) {
+			throw formatPreflightBlockError(preflight);
 		}
 		const original_endpoint = server.managed
 			? {
@@ -603,6 +591,20 @@ export async function queueBranchSwitch(
 			throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
 		if (existsSync(paths.journal))
 			throw new Error('Repair the interrupted publication before another operation.');
+		const strictBlocking = await blockingClientLeases(config);
+		if (strictBlocking.length) {
+			const hasGenuine = strictBlocking.some((entry) => entry.status === 'genuine');
+			const extra = strictBlocking
+				.filter((entry) => entry.status === 'legacy' || entry.status === 'unknown')
+				.map(formatLeaseDiagnostic)
+				.join(' ');
+			const lead = hasGenuine
+				? 'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday before moving branches.'
+				: 'Could not verify whether an assistant is connected to Saturday. Resolve the process lease below before moving branches.';
+			throw Object.assign(new Error(`${lead}${extra ? ` ${extra}` : ''}`), {
+				code: 'MCP_CONNECTED'
+			});
+		}
 		const check = validateSwitchCheck(installedCheck(config), config, { check_id, ref, commit });
 		const currentLocal = await localCodeState(config);
 		if (currentLocal.dirty || currentLocal.fingerprint !== check.local.fingerprint)
@@ -721,13 +723,166 @@ export async function queueBranchSwitch(
 				branch_switch,
 				source: null,
 				retry_pdf: false,
-				wait_for_disconnect: true
+				wait_for_disconnect: false
 			},
 			{ spawnWorker }
 		);
 	} finally {
 		await release();
 	}
+}
+function readServerRecordSafely() {
+	try {
+		return readServerRecord();
+	} catch {
+		return null;
+	}
+}
+export async function inspectUpdatePreflightLeases(config = getInstallation(), options = {}) {
+	const {
+		serverRecord: explicitServerRecord,
+		probeServer = probeDetails,
+		...leaseOptions
+	} = options && typeof options === 'object' ? options : {};
+	const { entries } = await inspectProcessLeases(config, { ...leaseOptions, includeSelf: false });
+	const capableMcp = [];
+	const oldMcp = [];
+	const legacy = [];
+	const unknown = [];
+	const webEntries = [];
+	for (const entry of entries) {
+		if (entry.status === 'dead' || entry.status === 'stale') continue;
+		if (entry.status === 'legacy') {
+			legacy.push(entry);
+		} else if (entry.status === 'unknown') {
+			unknown.push(entry);
+		} else if (entry.status === 'genuine') {
+			if (entry.role === 'mcp') {
+				if (entry.drain_api === 1) capableMcp.push(entry);
+				else oldMcp.push(entry);
+			} else if (entry.role === 'web') {
+				webEntries.push(entry);
+			} else {
+				unknown.push(entry);
+			}
+		}
+	}
+	let expectedWeb = null;
+	const unmanagedWeb = [];
+	const record =
+		explicitServerRecord !== undefined ? explicitServerRecord : readServerRecordSafely();
+	const hasLiveManagedChild = Boolean(
+		record &&
+		alive(record.pid) &&
+		Number.isSafeInteger(record.child_pid) &&
+		record.child_pid >= 1 &&
+		alive(record.child_pid)
+	);
+	if (webEntries.length > 0) {
+		let endpointVerified = false;
+		let endpointTransientFailure = false;
+		if (hasLiveManagedChild) {
+			try {
+				const detail = await probeServer(record);
+				endpointVerified = Boolean(detail?.ok);
+				endpointTransientFailure = Boolean(detail && !detail.ok && !detail.fatal);
+			} catch {
+				endpointVerified = false;
+				endpointTransientFailure = true;
+			}
+		}
+		for (const entry of webEntries) {
+			const matchesOwnedChild =
+				hasLiveManagedChild &&
+				entry.pid === record.child_pid &&
+				entry.server_generation === record.generation;
+			if (matchesOwnedChild && endpointVerified && expectedWeb === null) {
+				expectedWeb = entry;
+			} else if (matchesOwnedChild && endpointTransientFailure) {
+				unknown.push({
+					...entry,
+					status: 'unknown',
+					reason: 'web_health_unavailable'
+				});
+			} else {
+				unmanagedWeb.push(entry);
+			}
+		}
+	}
+	if (
+		hasLiveManagedChild &&
+		record.child_pid !== process.pid &&
+		!expectedWeb &&
+		!entries.some(
+			(entry) =>
+				entry.pid === record.child_pid && entry.status !== 'dead' && entry.status !== 'stale'
+		)
+	) {
+		unknown.push({
+			name: `${record.child_pid}.json`,
+			path: join(config.extension_state, 'processes', `${record.child_pid}.json`),
+			pid: record.child_pid,
+			role: 'web',
+			status: 'unknown',
+			reason: 'missing_web_lease'
+		});
+	}
+	const blocking = [...legacy, ...oldMcp, ...unknown, ...unmanagedWeb];
+	const blockedKind =
+		unmanagedWeb.length > 0
+			? 'unmanaged_web'
+			: oldMcp.length > 0 || legacy.length > 0
+				? 'old_runtime'
+				: unknown.length > 0
+					? 'unverified'
+					: null;
+	return {
+		entries,
+		capableMcp,
+		oldMcp,
+		legacy,
+		unknown,
+		expectedWeb,
+		unmanagedWeb,
+		blocking,
+		blockedKind,
+		ok: blocking.length === 0
+	};
+}
+export function formatPreflightBlockError(preflight) {
+	const parts = [];
+	if (preflight.unmanagedWeb?.length) {
+		const pids = preflight.unmanagedWeb.map((e) => e.pid).join(', ');
+		parts.push(
+			`An unmanaged or extra Saturday web server (PID ${pids}) is running. Stop that terminal or extra server process, then retry.`
+		);
+	}
+	if (preflight.oldMcp?.length) {
+		const pids = preflight.oldMcp.map((e) => e.pid).join(', ');
+		parts.push(
+			`An older Saturday assistant runtime (PID ${pids}) is connected without cooperative update support. Quit the assistant app or disconnect Saturday, then update.`
+		);
+	}
+	if (preflight.legacy?.length) {
+		const diagnostics = preflight.legacy.map(formatLeaseDiagnostic).join(' ');
+		parts.push(`An older Saturday runtime with a legacy lease is running. ${diagnostics}`);
+	}
+	if (preflight.unknown?.length) {
+		const diagnostics = preflight.unknown.map(formatLeaseDiagnostic).join(' ');
+		parts.push(
+			`Could not verify whether a Saturday runtime is active. Resolve the process lease below before trying to update. ${diagnostics}`
+		);
+	}
+	const code =
+		preflight.blockedKind === 'unmanaged_web'
+			? 'UNMANAGED_WEB_RUNTIME'
+			: preflight.blockedKind === 'old_runtime'
+				? 'OLD_RUNTIME_CONNECTED'
+				: 'UNVERIFIED_RUNTIME';
+	return Object.assign(
+		new Error(parts.join(' ') || 'A connected Saturday runtime blocked the update.'),
+		{ code }
+	);
 }
 export async function blockingClientLeases(config = getInstallation(), options = {}) {
 	const inspectionOptions =
@@ -743,38 +898,107 @@ export async function blockingClientLeases(config = getInstallation(), options =
 }
 export function formatAssistantConnectionNotice(blocking) {
 	if (!blocking.length) {
-		return { connected: false, verified: false, blocking, notice: null };
+		return {
+			connected: false,
+			verified: false,
+			capable: false,
+			blockedKind: null,
+			blocking,
+			notice: null
+		};
 	}
-	const verified = blocking.some((entry) => entry.status === 'genuine');
-	const diagnostics = blocking
-		.filter((entry) => entry.status === 'legacy' || entry.status === 'unknown')
-		.map(formatLeaseDiagnostic)
-		.join(' ');
-	if (verified) {
+	const capableMcp = blocking.filter(
+		(entry) => entry.status === 'genuine' && entry.role === 'mcp' && entry.drain_api === 1
+	);
+	const oldMcp = blocking.filter(
+		(entry) => entry.status === 'genuine' && entry.role === 'mcp' && entry.drain_api !== 1
+	);
+	const unmanagedWeb = blocking.filter(
+		(entry) => entry.status === 'genuine' && entry.role === 'web'
+	);
+	const legacy = blocking.filter((entry) => entry.status === 'legacy');
+	const unknown = blocking.filter((entry) => entry.status === 'unknown');
+	if (unmanagedWeb.length > 0) {
+		const pids = unmanagedWeb.map((e) => e.pid).join(', ');
+		return {
+			connected: true,
+			verified: false,
+			capable: false,
+			blockedKind: 'unmanaged_web',
+			blocking,
+			notice: {
+				title: 'Unmanaged Saturday server running',
+				message: `An unmanaged or extra Saturday web server (PID ${pids}) is running. Stop that terminal or extra server process, then check again.`
+			}
+		};
+	}
+	if (oldMcp.length > 0 || legacy.length > 0) {
+		const diagnostics = legacy.map(formatLeaseDiagnostic).join(' ');
+		const oldPids = oldMcp.map((e) => e.pid).join(', ');
+		const lead = oldMcp.length
+			? `An older Saturday assistant runtime (PID ${oldPids}) is connected without cooperative update support. Quit the assistant app or disconnect Saturday, then update.`
+			: 'An older Saturday runtime with a legacy lease is running. Quit the assistant app or stop older Saturday runtimes, then update.';
+		return {
+			connected: true,
+			verified: false,
+			capable: false,
+			blockedKind: 'old_runtime',
+			blocking,
+			notice: {
+				title: 'Older assistant runtime connected',
+				message: `${lead}${diagnostics ? ` ${diagnostics}` : ''}`
+			}
+		};
+	}
+	if (unknown.length > 0) {
+		const diagnostics = unknown.map(formatLeaseDiagnostic).join(' ');
+		return {
+			connected: true,
+			verified: false,
+			capable: false,
+			blockedKind: 'unverified',
+			blocking,
+			notice: {
+				title: 'Assistant connection unverified',
+				message: `Could not verify whether an assistant is connected. Saturday blocks updates until the lease is resolved. ${diagnostics}`
+			}
+		};
+	}
+	if (capableMcp.length > 0) {
 		return {
 			connected: true,
 			verified: true,
+			capable: true,
+			blockedKind: null,
 			blocking,
 			notice: {
 				title: 'Assistant connected',
 				message:
-					'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday before the update finishes building. Saturday waits up to two minutes, then stops without changing anything.' +
-					(diagnostics ? ` ${diagnostics}` : '')
+					'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish, then disconnect your assistant automatically before updating. Use Reconnect Saturday afterward if your client does not reconnect automatically.'
 			}
 		};
 	}
 	return {
-		connected: true,
+		connected: false,
 		verified: false,
-		blocking,
-		notice: {
-			title: 'Assistant connection unverified',
-			message: `Could not verify whether an assistant is connected. Saturday blocks updates until the lease is resolved. ${diagnostics}`
-		}
+		capable: false,
+		blockedKind: null,
+		blocking: [],
+		notice: null
 	};
 }
 export async function assistantConnectionNotice(config = getInstallation(), options = {}) {
-	return formatAssistantConnectionNotice(await blockingClientLeases(config, options));
+	const preflight = await inspectUpdatePreflightLeases(config, options);
+	const allRelevant = [...preflight.blocking, ...preflight.capableMcp];
+	const formatted = formatAssistantConnectionNotice(allRelevant);
+	return {
+		...formatted,
+		capableMcp: preflight.capableMcp,
+		oldMcp: preflight.oldMcp,
+		legacy: preflight.legacy,
+		unknown: preflight.unknown,
+		unmanagedWeb: preflight.unmanagedWeb
+	};
 }
 // Counts live assistant (MCP) processes. Web UI leases are excluded; they stop with the UI.
 export async function connectedClients(config = getInstallation(), options = {}) {

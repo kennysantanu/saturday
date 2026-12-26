@@ -19,6 +19,7 @@ const CANONICAL_LEASE_NAME = /^[1-9]\d*\.json$/;
 const ATOMIC_TEMP_NAME =
 	/^\d+\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i;
 const INSTANCE_ID_PATTERN = /^[a-f0-9-]{16,64}$/i;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_256_PATTERN = /^[0-9a-f]{64}$/;
 const REGISTRY_SYMBOL = Symbol.for('saturday.processLeases.registry.v1');
 
@@ -57,6 +58,8 @@ function isOwnPublishedRecordOnDisk(entry) {
 			parsed.role === entry.role &&
 			parsed.identity_port === entry.identity_port &&
 			parsed.instance_id === entry.instance_id &&
+			(parsed.drain_api ?? null) === (entry.drain_api ?? null) &&
+			(parsed.server_generation ?? null) === (entry.server_generation ?? null) &&
 			typeof parsed.secret === 'string' &&
 			parsed.secret.length === entry.secret.length &&
 			timingSafeEqual(Buffer.from(parsed.secret, 'utf8'), Buffer.from(entry.secret, 'utf8'))
@@ -106,7 +109,8 @@ function installExitHook(registry) {
 	process.on('exit', cleanupOwnedLeasesSync);
 }
 
-function attachIdentitySocketHandler(socket, { pid, instance_id, secret }) {
+function attachIdentitySocketHandler(socket, identity) {
+	const { pid, instance_id, secret } = identity;
 	socket.unref();
 	socket.setTimeout(PROBE_TIMEOUT_MS);
 	let buffer = Buffer.alloc(0);
@@ -136,13 +140,19 @@ function attachIdentitySocketHandler(socket, { pid, instance_id, secret }) {
 			return;
 		}
 		const hmac = computeLeaseHmac(secret, match[1], pid, instance_id);
-		const response =
-			JSON.stringify({
-				v: LEASE_VERSION,
-				pid,
-				instance_id,
-				hmac
-			}) + '\n';
+		const payload = {
+			v: LEASE_VERSION,
+			pid,
+			instance_id,
+			hmac,
+			...(identity.drain_api !== undefined && identity.drain_api !== null
+				? { drain_api: identity.drain_api }
+				: {}),
+			...(identity.server_generation !== undefined && identity.server_generation !== null
+				? { server_generation: identity.server_generation }
+				: {})
+		};
+		const response = JSON.stringify(payload) + '\n';
 		if (Buffer.byteLength(response, 'utf8') > MAX_FRAME_BYTES) {
 			failSocket();
 			return;
@@ -228,7 +238,30 @@ function publicRegistration(entry) {
 		lease_version: LEASE_VERSION,
 		instance_id: entry.instance_id,
 		identity_port: entry.identity_port,
+		...(entry.drain_api !== undefined && entry.drain_api !== null
+			? { drain_api: entry.drain_api }
+			: {}),
+		...(entry.server_generation !== undefined && entry.server_generation !== null
+			? { server_generation: entry.server_generation }
+			: {}),
 		path: entry.leasePath
+	};
+}
+
+function buildLeasePayload(entry) {
+	return {
+		pid: entry.pid,
+		role: entry.role,
+		lease_version: LEASE_VERSION,
+		instance_id: entry.instance_id,
+		secret: entry.secret,
+		identity_port: entry.identity_port,
+		...(entry.drain_api !== undefined && entry.drain_api !== null
+			? { drain_api: entry.drain_api }
+			: {}),
+		...(entry.server_generation !== undefined && entry.server_generation !== null
+			? { server_generation: entry.server_generation }
+			: {})
 	};
 }
 
@@ -313,7 +346,23 @@ export async function registerProcessLease(config = getInstallation(), role = 'm
 	if (!VALID_ROLES.has(role)) throw new Error(`Unsupported process lease role: ${String(role)}.`);
 	if (!config?.extension_state || typeof config.extension_state !== 'string')
 		throw new Error('Extension state directory is required for process lease registration.');
-	const { writeLease = atomicJson } = options;
+	const { writeLease = atomicJson, drainApi, serverGeneration } = options;
+	const normalizedDrainApi =
+		drainApi !== undefined && drainApi !== null
+			? Number.isSafeInteger(drainApi) && drainApi >= 1
+				? drainApi
+				: (() => {
+						throw new Error(`Unsupported drain_api value: ${String(drainApi)}.`);
+					})()
+			: undefined;
+	const normalizedServerGeneration =
+		serverGeneration !== undefined && serverGeneration !== null && serverGeneration !== ''
+			? typeof serverGeneration === 'string' && UUID_PATTERN.test(serverGeneration)
+				? serverGeneration
+				: (() => {
+						throw new Error(`Unsupported server_generation value: ${String(serverGeneration)}.`);
+					})()
+			: undefined;
 	const stateDir = resolve(config.extension_state);
 	const processesDir = join(stateDir, 'processes');
 	const registry = getGlobalRegistry();
@@ -338,24 +387,35 @@ export async function registerProcessLease(config = getInstallation(), role = 'm
 
 		const existing = registry.entries.get(stateDir);
 		if (existing && !existing.closing) {
-			if (existing.role === role && existing.published && isOwnPublishedRecordOnDisk(existing)) {
+			const nextDrainApi =
+				normalizedDrainApi !== undefined ? normalizedDrainApi : existing.drain_api;
+			const nextGeneration =
+				normalizedServerGeneration !== undefined
+					? normalizedServerGeneration
+					: existing.server_generation;
+			if (
+				existing.role === role &&
+				existing.drain_api === nextDrainApi &&
+				existing.server_generation === nextGeneration &&
+				existing.published &&
+				isOwnPublishedRecordOnDisk(existing)
+			) {
 				return publicRegistration(existing);
 			}
 			const previousRole = existing.role;
+			const previousDrainApi = existing.drain_api;
+			const previousGeneration = existing.server_generation;
 			existing.role = role;
+			existing.drain_api = nextDrainApi;
+			existing.server_generation = nextGeneration;
 			try {
-				await writeLease(existing.leasePath, {
-					pid: existing.pid,
-					role: existing.role,
-					lease_version: LEASE_VERSION,
-					instance_id: existing.instance_id,
-					secret: existing.secret,
-					identity_port: existing.identity_port
-				});
+				await writeLease(existing.leasePath, buildLeasePayload(existing));
 				existing.published = true;
 				return publicRegistration(existing);
 			} catch (error) {
 				existing.role = previousRole;
+				existing.drain_api = previousDrainApi;
+				existing.server_generation = previousGeneration;
 				throw error;
 			}
 		}
@@ -365,6 +425,8 @@ export async function registerProcessLease(config = getInstallation(), role = 'm
 			leasePath: join(processesDir, `${process.pid}.json`),
 			pid: process.pid,
 			role,
+			drain_api: normalizedDrainApi,
+			server_generation: normalizedServerGeneration,
 			instance_id: randomUUID(),
 			secret: randomBytes(32).toString('hex'),
 			identity_port: null,
@@ -375,14 +437,7 @@ export async function registerProcessLease(config = getInstallation(), role = 'm
 		await createIdentityListener(entry);
 		registry.entries.set(stateDir, entry);
 		try {
-			await writeLease(entry.leasePath, {
-				pid: entry.pid,
-				role: entry.role,
-				lease_version: LEASE_VERSION,
-				instance_id: entry.instance_id,
-				secret: entry.secret,
-				identity_port: entry.identity_port
-			});
+			await writeLease(entry.leasePath, buildLeasePayload(entry));
 			entry.published = true;
 			return publicRegistration(entry);
 		} catch (error) {
@@ -397,6 +452,34 @@ export async function registerProcessLease(config = getInstallation(), role = 'm
 			});
 			throw error;
 		}
+	});
+}
+
+export async function releaseProcessLease(config = getInstallation()) {
+	if (!config?.extension_state || typeof config.extension_state !== 'string') return;
+	const stateDir = resolve(config.extension_state);
+	const registry = getGlobalRegistry();
+	return serializeForStateDir(registry, stateDir, async () => {
+		const entry = registry.entries.get(stateDir);
+		if (!entry) return;
+		entry.closing = true;
+		registry.entries.delete(stateDir);
+		if (entry.published && isOwnPublishedRecordOnDisk(entry)) {
+			try {
+				await fs.rm(entry.leasePath, { force: true });
+			} catch {
+				// Best-effort lease removal during shutdown.
+			}
+		}
+		entry.published = false;
+		await new Promise((resolveClose) => {
+			try {
+				if (entry.server) entry.server.close(() => resolveClose());
+				else resolveClose();
+			} catch {
+				resolveClose();
+			}
+		});
 	});
 }
 
@@ -486,7 +569,25 @@ export function defaultProbeEndpoint(
 				finish({ status: 'stale', reason: 'proof_mismatch' });
 				return;
 			}
-			finish({ status: 'genuine', reason: 'verified' });
+			const probedDrainApi =
+				parsed.drain_api !== undefined
+					? Number.isSafeInteger(parsed.drain_api) && parsed.drain_api >= 1
+						? parsed.drain_api
+						: null
+					: null;
+			const probedGeneration =
+				parsed.server_generation !== undefined
+					? typeof parsed.server_generation === 'string' &&
+						UUID_PATTERN.test(parsed.server_generation)
+						? parsed.server_generation
+						: null
+					: null;
+			finish({
+				status: 'genuine',
+				reason: 'verified',
+				drain_api: probedDrainApi,
+				server_generation: probedGeneration
+			});
 		});
 		socket.on('end', () => finish({ status: 'unknown', reason: 'truncated_response' }));
 		socket.on('close', () => finish({ status: 'unknown', reason: 'truncated_response' }));
@@ -520,6 +621,13 @@ function describeReason(reason) {
 	if (reason === 'pid_permission_denied') return 'permission denied probing PID';
 	if (reason === 'invalid_pid' || reason === 'pid_probe_failed')
 		return 'invalid or unprobeable PID';
+	if (reason === 'capability_mismatch')
+		return 'lease capability does not match the runtime identity response';
+	if (reason === 'generation_mismatch')
+		return 'lease server generation does not match the runtime identity response';
+	if (reason === 'web_health_unavailable')
+		return 'managed web server health probe did not respond in time';
+	if (reason === 'missing_web_lease') return 'running managed web server has no process lease';
 	if (reason.startsWith('probe_error:')) return `identity probe error (${reason.slice(12)})`;
 	if (reason.startsWith('read_error:')) return `lease read error (${reason.slice(11)})`;
 	if (reason.startsWith('lstat_error:')) return `lease stat error (${reason.slice(12)})`;
@@ -544,6 +652,16 @@ function validateV2Record(record, filePid) {
 		!Number.isInteger(record.identity_port) ||
 		record.identity_port < 1 ||
 		record.identity_port > 65535
+	)
+		return false;
+	if (
+		record.drain_api !== undefined &&
+		(!Number.isSafeInteger(record.drain_api) || record.drain_api < 1)
+	)
+		return false;
+	if (
+		record.server_generation !== undefined &&
+		(typeof record.server_generation !== 'string' || !UUID_PATTERN.test(record.server_generation))
 	)
 		return false;
 	return true;
@@ -674,6 +792,34 @@ async function inspectLeaseEntry(dir, name, options) {
 			{ nonce: createNonce(), timeoutMs }
 		);
 		if (probe.status === 'genuine') {
+			const recordDrainApi = record.drain_api ?? null;
+			const recordGeneration = record.server_generation ?? null;
+			if (probe.drain_api !== undefined && probe.drain_api !== recordDrainApi) {
+				return {
+					name,
+					path,
+					pid,
+					role: null,
+					lease_version: LEASE_VERSION,
+					instance_id: record.instance_id,
+					identity_port: record.identity_port,
+					status: 'unknown',
+					reason: 'capability_mismatch'
+				};
+			}
+			if (probe.server_generation !== undefined && probe.server_generation !== recordGeneration) {
+				return {
+					name,
+					path,
+					pid,
+					role: null,
+					lease_version: LEASE_VERSION,
+					instance_id: record.instance_id,
+					identity_port: record.identity_port,
+					status: 'unknown',
+					reason: 'generation_mismatch'
+				};
+			}
 			return {
 				name,
 				path,
@@ -682,6 +828,9 @@ async function inspectLeaseEntry(dir, name, options) {
 				lease_version: LEASE_VERSION,
 				instance_id: record.instance_id,
 				identity_port: record.identity_port,
+				drain_api: probe.drain_api !== undefined ? probe.drain_api : recordDrainApi,
+				server_generation:
+					probe.server_generation !== undefined ? probe.server_generation : recordGeneration,
 				status: 'genuine',
 				reason: probe.reason
 			};

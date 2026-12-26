@@ -92,8 +92,12 @@
 				Hosted-only chats cannot launch this stdio server.
 			</li>
 			<li>
-				Preserve other server entries. Reconnect, then ask for <code>get_saturday_info</code> and compare
-				the identities below.
+				Preserve other server entries. For managed installations updated from an earlier release,
+				refresh your client configuration once so it points at the managed MCP entry beside
+				<code>installation.json</code> (with <code>--replace --confirm</code> for JSON clients). Use
+				<strong>Reconnect Saturday</strong>
+				after updates when your client requires manual reconnect, then ask for
+				<code>get_saturday_info</code> and compare the identities below.
 			</li>
 		</ol>
 	</details>

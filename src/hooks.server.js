@@ -1,5 +1,5 @@
 import { building } from '$app/environment';
-import { withServerActivity, commitServerControl } from '$lib/server/server-lifecycle.js';
+import { withResponseServerActivity, commitServerControl } from '$lib/server/server-lifecycle.js';
 import {
 	initializeAccessSettings,
 	readAccessSettings,
@@ -31,7 +31,9 @@ export async function init() {
 		console.error('Sign-in settings need local access recovery.');
 	}
 	try {
-		await registerExtensionRuntime('web');
+		await registerExtensionRuntime('web', {
+			serverGeneration: process.env.SATURDAY_SERVER_GENERATION || undefined
+		});
 	} catch (e) {
 		runtimeUnavailable = true;
 		console.error(`Extension runtime registration failed: ${e.message}`);
@@ -142,12 +144,19 @@ export async function handle({ event, resolve }) {
 			sameSite: 'strict',
 			secure: event.url.protocol === 'https:'
 		});
+	const isFencedStreamDownload =
+		event.request.method === 'GET' &&
+		(path.startsWith('/settings/backups/') ||
+			path.startsWith('/settings/files/') ||
+			path.startsWith('/api/files/') ||
+			path.startsWith('/extensions/backup/'));
 	if (
-		!['GET', 'HEAD', 'OPTIONS'].includes(event.request.method) &&
-		[...event.url.searchParams.keys()].find((key) => key.startsWith('/')) !== '/serverControl'
+		(!['GET', 'HEAD', 'OPTIONS'].includes(event.request.method) &&
+			[...event.url.searchParams.keys()].find((key) => key.startsWith('/')) !== '/serverControl') ||
+		isFencedStreamDownload
 	) {
 		try {
-			return await withServerActivity(() => resolve(event));
+			return await withResponseServerActivity(() => resolve(event));
 		} catch (e) {
 			if (e.code === 'BUSY')
 				return new Response('Saturday is stopping or restarting. Retry when ready.', {

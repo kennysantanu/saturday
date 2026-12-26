@@ -16,6 +16,7 @@ import {
 	formatLeaseDiagnostic,
 	inspectProcessLeases,
 	registerProcessLease,
+	releaseProcessLease,
 	sweepDeadLeases
 } from '../src/lib/server/process-leases.js';
 import {
@@ -26,7 +27,9 @@ import {
 } from '../src/lib/server/installation-operations.js';
 import {
 	claimInstallationMaintenance,
+	readMaintenanceRecord,
 	withServerActivity,
+	withResponseServerActivity,
 	serverPaths
 } from '../src/lib/server/server-lifecycle.js';
 import {
@@ -517,7 +520,6 @@ test('EPERM from probePid returns unknown immediately before reading body or pro
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
-
 test('validation rejects invalid PID, port, unsupported version, symlinks, and unrecognized entries', async () => {
 	const { root, config, processesDir } = await makeTempConfig();
 	try {
@@ -682,7 +684,6 @@ test('compatibility fixtures preserve conservative legacy role behavior without 
 		await fs.rm(root, { recursive: true, force: true });
 	}
 });
-
 test('exit cleanup removes own lease on EOF/SIGTERM/SIGINT, preserves replaced files, and survives denied unlink', async () => {
 	const { root, config, processesDir } = await makeTempConfig();
 	const children = [];
@@ -930,6 +931,8 @@ test('branch reset deletes lease evidence, proving the final guard must precede 
 			'SATURDAY_EXTENSIONS_PATH'
 		])
 			delete process.env[key];
+		for (const key of Object.keys(process.env))
+			if (key.startsWith('SATURDAY_')) delete process.env[key];
 		process.env.SATURDAY_INSTALLATION_PATH = config.descriptor_path;
 
 		// Calling reset/branch helpers does not initialize SQLite.
@@ -983,6 +986,287 @@ test('branch reset deletes lease evidence, proving the final guard must precede 
 		}
 	} finally {
 		for (const child of children) await stopChild(child);
+		for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+		Object.assign(process.env, prior);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test('v2 leases verify drain_api and server_generation over identity socket and reject forged disk fields', async () => {
+	const { root, config, processesDir } = await makeTempConfig();
+	const children = [];
+	const moduleUrl = new URL('../src/lib/server/process-leases.js', import.meta.url).href;
+	const spawnCustom = (role, opts) => {
+		const script = `
+			import { registerProcessLease } from ${JSON.stringify(moduleUrl)};
+			process.on('SIGTERM', () => process.exit(143));
+			const info = await registerProcessLease(JSON.parse(process.argv[1]), process.argv[2], JSON.parse(process.argv[3]));
+			process.stdout.write(JSON.stringify(info) + '\\n');
+			setInterval(() => {}, 60000);
+		`;
+		const child = spawn(
+			process.execPath,
+			['--input-type=module', '-e', script, JSON.stringify(config), role, JSON.stringify(opts)],
+			{ stdio: ['ignore', 'pipe', 'pipe'] }
+		);
+		children.push(child);
+		return new Promise((res, rej) => {
+			let out = '';
+			let err = '';
+			child.stderr.on('data', (c) => (err += c));
+			child.stdout.on('data', (c) => {
+				out += c;
+				const nl = out.indexOf('\n');
+				if (nl !== -1) res({ child, info: JSON.parse(out.slice(0, nl)) });
+			});
+			child.once('exit', (code) => {
+				if (!out.includes('\n')) rej(new Error(`child exited (${code}): ${err}`));
+			});
+		});
+	};
+	try {
+		const capable = await spawnCustom('mcp', { drainApi: 1 });
+		const oldV2 = await spawnCustom('mcp', {});
+		const gen = randomUUID();
+		const web = await spawnCustom('web', { serverGeneration: gen });
+
+		const inspected = await inspectProcessLeases(config, { includeSelf: false });
+		const byPid = new Map(inspected.entries.map((e) => [e.pid, e]));
+		assert.equal(byPid.get(capable.child.pid).status, 'genuine');
+		assert.equal(byPid.get(capable.child.pid).drain_api, 1);
+		assert.equal(byPid.get(oldV2.child.pid).status, 'genuine');
+		assert.equal(byPid.get(oldV2.child.pid).drain_api, null);
+		assert.equal(byPid.get(web.child.pid).status, 'genuine');
+		assert.equal(byPid.get(web.child.pid).server_generation, gen);
+
+		// Forging drain_api: 1 on disk onto an old v2 lease is rejected by the identity challenge.
+		const oldLeasePath = join(processesDir, `${oldV2.child.pid}.json`);
+		const oldRaw = JSON.parse(readFileSync(oldLeasePath, 'utf8'));
+		oldRaw.drain_api = 1;
+		await fs.writeFile(oldLeasePath, JSON.stringify(oldRaw), { mode: 0o600 });
+
+		// Forging server_generation on disk onto a web lease is also rejected.
+		const webLeasePath = join(processesDir, `${web.child.pid}.json`);
+		const webRaw = JSON.parse(readFileSync(webLeasePath, 'utf8'));
+		webRaw.server_generation = randomUUID();
+		await fs.writeFile(webLeasePath, JSON.stringify(webRaw), { mode: 0o600 });
+
+		const afterForge = await inspectProcessLeases(config, { includeSelf: false });
+		const forgedByPid = new Map(afterForge.entries.map((e) => [e.pid, e]));
+		assert.equal(forgedByPid.get(oldV2.child.pid).status, 'unknown');
+		assert.equal(forgedByPid.get(oldV2.child.pid).reason, 'capability_mismatch');
+		assert.equal(forgedByPid.get(web.child.pid).status, 'unknown');
+		assert.equal(forgedByPid.get(web.child.pid).reason, 'generation_mismatch');
+
+		// In-process releaseProcessLease removes own lease and closes listener cleanly.
+		const selfLease = await registerProcessLease(config, 'mcp', { drainApi: 1 });
+		assert.equal(existsSync(selfLease.path), true);
+		await releaseProcessLease(config);
+		assert.equal(existsSync(selfLease.path), false);
+	} finally {
+		for (const child of children) await stopChild(child);
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
+test('withResponseServerActivity holds markers through stream completion, cancellation and error, and releases bodyless/failed handlers', async () => {
+	const { root, config } = await makeTempConfig();
+	const prior = { ...process.env };
+	try {
+		await fs.mkdir(config.data_root, { recursive: true });
+		await fs.writeFile(
+			config.descriptor_path,
+			JSON.stringify({
+				format: 'saturday.installation',
+				version: 1,
+				mode: 'source',
+				installation_id: config.installation_id,
+				code_root: config.code_root,
+				node_path: config.node_path,
+				runtime_root: join(root, 'runtime'),
+				data_root: config.data_root,
+				database: config.database,
+				files: config.files,
+				files_state: `${config.files}.state`,
+				database_backups: join(config.data_root, 'backups', 'database'),
+				database_restore: `${config.database}.restore`,
+				file_backups: join(config.data_root, 'backups', 'files'),
+				extension_state: config.extension_state,
+				extension_code: config.extension_code,
+				extension_backups: config.extension_backups,
+				logs: join(config.data_root, 'logs'),
+				port: 3000,
+				initialized: { database: false, files: false },
+				setup: {}
+			})
+		);
+		for (const key of Object.keys(process.env))
+			if (key.startsWith('SATURDAY_')) delete process.env[key];
+		process.env.SATURDAY_INSTALLATION_PATH = config.descriptor_path;
+		const activitiesDir = serverPaths().activities;
+		const markerCount = async () =>
+			existsSync(activitiesDir) ? (await fs.readdir(activitiesDir)).length : 0;
+
+		// No server.json exists: activity marker is still created (covers MCP startup with no web record).
+		let seenInside = 0;
+		await withServerActivity(async () => {
+			seenInside = await markerCount();
+		});
+		assert.equal(seenInside, 1, 'activity marker created even when server.json is absent');
+		assert.equal(await markerCount(), 0);
+
+		// 1. Bodyless response releases immediately on return.
+		const bodyless = await withResponseServerActivity(() => new Response(null, { status: 204 }));
+		assert.equal(bodyless.status, 204);
+		assert.equal(await markerCount(), 0, 'bodyless response releases marker immediately');
+
+		// 2. Handler failure releases immediately.
+		await assert.rejects(
+			withResponseServerActivity(async () => {
+				assert.equal(await markerCount(), 1);
+				throw new Error('boom');
+			}),
+			/boom/
+		);
+		assert.equal(await markerCount(), 0, 'throwing handler releases marker immediately');
+
+		// 3. Streamed response holds marker until completion.
+		let releaseChunk;
+		const completeRes = await withResponseServerActivity(
+			() =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							controller.enqueue(new TextEncoder().encode('part1-'));
+							releaseChunk = () => {
+								controller.enqueue(new TextEncoder().encode('part2'));
+								controller.close();
+							};
+						}
+					})
+				)
+		);
+		assert.equal(await markerCount(), 1, 'marker stays held while stream is open');
+		const reader1 = completeRes.body.getReader();
+		const first = await reader1.read();
+		assert.equal(new TextDecoder().decode(first.value), 'part1-');
+		assert.equal(await markerCount(), 1, 'marker stays held mid-stream');
+		releaseChunk();
+		const second = await reader1.read();
+		assert.equal(new TextDecoder().decode(second.value), 'part2');
+		const done1 = await reader1.read();
+		assert.equal(done1.done, true);
+		assert.equal(await markerCount(), 0, 'marker released when stream completes');
+
+		// 4. Streamed response holds marker until cancellation.
+		const cancelRes = await withResponseServerActivity(
+			() =>
+				new Response(
+					new ReadableStream({
+						pull() {
+							return new Promise(() => {});
+						}
+					})
+				)
+		);
+		assert.equal(await markerCount(), 1);
+		await cancelRes.body.cancel('client aborted');
+		assert.equal(await markerCount(), 0, 'marker released when stream cancels');
+
+		// 5. Streamed response holds marker until error.
+		let failStream;
+		const errorRes = await withResponseServerActivity(
+			() =>
+				new Response(
+					new ReadableStream({
+						start(controller) {
+							failStream = () => controller.error(new Error('stream broken'));
+						}
+					})
+				)
+		);
+		assert.equal(await markerCount(), 1);
+		const errorRead = errorRes.body.getReader().read();
+		failStream();
+		await assert.rejects(errorRead, /stream broken/);
+		assert.equal(await markerCount(), 0, 'marker released when stream errors');
+
+		// 6. Concurrent dead non-persistent fence cleanup tolerates ENOENT, removes abandoned drain dir, and never unlinks a newly claimed fence.
+		await fs.mkdir(serverPaths().root, { recursive: true, mode: 0o700 });
+		const deadToken = randomBytes(32).toString('hex');
+		const deadOpId = randomUUID();
+		const abandonedDrainDir = join(serverPaths().drain, deadOpId);
+		await fs.mkdir(abandonedDrainDir, { recursive: true, mode: 0o700 });
+		await fs.writeFile(
+			join(abandonedDrainDir, `${randomUUID()}.json`),
+			JSON.stringify({ fence_token: deadToken })
+		);
+		await fs.writeFile(
+			serverPaths().maintenance,
+			JSON.stringify({
+				pid: 999999999,
+				token: deadToken,
+				persistent: false,
+				installation_id: config.installation_id,
+				operation_id: deadOpId
+			}),
+			{ mode: 0o600 }
+		);
+		// Race a live maintenance claim against concurrent child processes running withServerActivity on the dead fence.
+		const lifecycleUrl = new URL('../src/lib/server/server-lifecycle.js', import.meta.url).href;
+		const runConcurrentActivityChild = () =>
+			new Promise((resolveChild, rejectChild) => {
+				const child = spawn(
+					process.execPath,
+					[
+						'--input-type=module',
+						'-e',
+						`import { withServerActivity } from ${JSON.stringify(lifecycleUrl)};
+						let ok = 0, busy = 0;
+						for (let i = 0; i < 10; i++) {
+							try { withServerActivity(() => 'ok'); ok += 1; }
+							catch (err) { if (err.code === 'BUSY') busy += 1; else throw err; }
+						}
+						process.stdout.write(JSON.stringify({ ok, busy }) + '\\n');`
+					],
+					{ env: process.env, stdio: ['ignore', 'pipe', 'pipe'] }
+				);
+				let out = '';
+				let err = '';
+				child.stdout.on('data', (c) => (out += c));
+				child.stderr.on('data', (c) => (err += c));
+				child.once('exit', (code) => {
+					if (code !== 0) rejectChild(new Error(`child failed (${code}): ${err}`));
+					else resolveChild(JSON.parse(out.trim()));
+				});
+			});
+		const [newClaim, ...childResults] = await Promise.all([
+			claimInstallationMaintenance({
+				persistent: false,
+				operationId: randomUUID(),
+				drainDeadline: Date.now() + 5000
+			}),
+			runConcurrentActivityChild(),
+			runConcurrentActivityChild(),
+			runConcurrentActivityChild()
+		]);
+		try {
+			assert.equal(childResults.length, 3);
+			for (const res of childResults) {
+				assert.equal(res.ok + res.busy, 10, 'every concurrent call either succeeded or saw BUSY');
+			}
+			assert.equal(
+				existsSync(abandonedDrainDir),
+				false,
+				'abandoned drain directory for dead controller cleaned up'
+			);
+			const onDisk = readMaintenanceRecord();
+			assert.equal(onDisk?.token, newClaim.token, 'newly claimed fence was never unlinked');
+		} finally {
+			await newClaim.release();
+		}
+		assert.equal(readMaintenanceRecord(), null);
+	} finally {
 		for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
 		Object.assign(process.env, prior);
 		await fs.rm(root, { recursive: true, force: true });

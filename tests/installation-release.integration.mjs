@@ -343,29 +343,77 @@ test(
 						).isError,
 						true
 					);
+					const leasePath = join(config.extension_state, 'processes', `${client.child.pid}.json`);
+					const isCapableClient =
+						existsSync(leasePath) &&
+						JSON.parse(await fs.readFile(leasePath, 'utf8')).drain_api === 1;
 					const queued = await client.call('update_saturday', {
 						check_id: check.id,
 						confirm: true
 					});
 					assert.equal(queued.reconnect_required, true);
-					let waiting;
-					for (let i = 0; i < 1200; i++) {
-						waiting = JSON.parse(
-							await fs.readFile(join(root, 'installation/installation.state/operation.json'))
+					if (isCapableClient) {
+						const queuedStatus = await client.call('get_update_status');
+						assert.ok(
+							['queued', 'staging', 'waiting_for_disconnect'].includes(
+								queuedStatus.operation.status
+							),
+							JSON.stringify(queuedStatus)
 						);
-						if (waiting.status === 'waiting_for_disconnect' || waiting.error) break;
-						await new Promise((r) => setTimeout(r, 100));
+						let waiting;
+						for (let i = 0; i < 4800; i++) {
+							waiting = JSON.parse(
+								await fs.readFile(join(root, 'installation/installation.state/operation.json'))
+							);
+							if (
+								waiting.status === 'waiting_for_disconnect' ||
+								waiting.status === 'backing_up' ||
+								waiting.status === 'publishing' ||
+								waiting.status === 'complete' ||
+								waiting.error
+							)
+								break;
+							await new Promise((r) => setTimeout(r, 25));
+						}
+						assert.equal(waiting.status, 'waiting_for_disconnect', JSON.stringify(waiting));
+						assert.equal(waiting.error, undefined, JSON.stringify(waiting));
+						assert.equal(JSON.parse(await fs.readFile(descriptor)).release, '0.1.1');
+						assert.deepEqual(records(), originalRecords);
+						// Capable clients must retire automatically without client.close().
+						const exitResult = await Promise.race([
+							client.exited,
+							new Promise((_, reject) =>
+								setTimeout(
+									() => reject(new Error('Capable MCP client did not retire automatically')),
+									30000
+								)
+							)
+						]);
+						assert.equal(exitResult.code, 0, JSON.stringify(exitResult));
+						assert.equal(exitResult.signal, null, JSON.stringify(exitResult));
+						assert.equal(existsSync(leasePath), false, 'MCP process lease removed on retirement');
+						await client.close();
+						client = null;
+					} else {
+						let waiting;
+						for (let i = 0; i < 1200; i++) {
+							waiting = JSON.parse(
+								await fs.readFile(join(root, 'installation/installation.state/operation.json'))
+							);
+							if (waiting.status === 'waiting_for_disconnect' || waiting.error) break;
+							await new Promise((r) => setTimeout(r, 100));
+						}
+						assert.equal(waiting.status, 'waiting_for_disconnect', JSON.stringify(waiting));
+						assert.equal(waiting.error, undefined, JSON.stringify(waiting));
+						assert.equal(
+							(await client.call('get_update_status')).operation.status,
+							'waiting_for_disconnect'
+						);
+						assert.equal(JSON.parse(await fs.readFile(descriptor)).release, '0.1.1');
+						assert.deepEqual(records(), originalRecords);
+						await client.close();
+						client = null;
 					}
-					assert.equal(waiting.status, 'waiting_for_disconnect', JSON.stringify(waiting));
-					assert.equal(waiting.error, undefined);
-					assert.equal(
-						(await client.call('get_update_status')).operation.status,
-						'waiting_for_disconnect'
-					);
-					assert.equal(JSON.parse(await fs.readFile(descriptor)).release, '0.1.1');
-					assert.deepEqual(records(), originalRecords);
-					await client.close();
-					client = null;
 				}
 				const completed = await terminal();
 				assert.equal(completed.status, 'complete', JSON.stringify(completed));
