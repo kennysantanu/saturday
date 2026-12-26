@@ -15,15 +15,36 @@ import {
 	restoreBackup
 } from '$lib/server/application.js';
 import { localPlatform } from '$lib/server/platform.js';
+import { localBrowser } from '$lib/server/access-settings.js';
+import {
+	sanitizeLanBackupHistory,
+	sanitizeLanDiagnostics,
+	sanitizeLanFileBackups,
+	sanitizeLanFilePairPreview,
+	sanitizeLanFilePreview,
+	sanitizeLanFileSummary,
+	sanitizeLanRestorePreview
+} from '$lib/server/settings-filter.js';
 import { fail, redirect } from '@sveltejs/kit';
 import { settled } from '$lib/server/settled.js';
 import { publicBackupError, MAX_BACKUP_BYTES, BackupError } from '$lib/server/backups.js';
-function actionFailure(error) {
+import { publicFileError } from '$lib/server/files/store.js';
+function actionFailure(event, error) {
+	const local = localBrowser(event);
 	const detail =
-		error.code && !(error instanceof BackupError)
+		local && error?.code && !(error instanceof BackupError)
 			? { code: error.code, message: error.message }
 			: publicBackupError(error);
 	return fail(detail.code === 'backup_too_large' ? 413 : 400, { backupError: detail.message });
+}
+function fileActionFailure(event, error, fallback) {
+	if (localBrowser(event)) {
+		return fail(400, { fileError: error?.code ? error.message : fallback });
+	}
+	if (error instanceof BackupError) {
+		return fail(400, { fileError: publicBackupError(error).message });
+	}
+	return fail(400, { fileError: publicFileError(error).message });
 }
 // Bound multipart buffering in development too; production also has BODY_SIZE_LIMIT.
 async function boundedForm(request) {
@@ -50,7 +71,7 @@ async function boundedForm(request) {
 		headers: { 'content-type': request.headers.get('content-type') ?? '' }
 	}).formData();
 }
-export async function loadFileStore() {
+export async function loadFileStore({ local = true } = {}) {
 	let filesError = null,
 		fileSummary = null,
 		fileBackups = [];
@@ -58,11 +79,21 @@ export async function loadFileStore() {
 		fileSummary = await storageSummary();
 		fileBackups = (await listFileBackups()).backups;
 	} catch (e) {
-		filesError = e.code ? e.message : 'File store unavailable.';
+		filesError = local && e.code ? e.message : 'File store unavailable.';
 	}
-	return { filesError, fileSummary, fileBackups };
+	if (!local) {
+		return {
+			filesError,
+			fileSummary: sanitizeLanFileSummary(fileSummary),
+			fileBackups: sanitizeLanFileBackups(fileBackups),
+			manifestSummary: fileSummary
+				? { format: fileSummary.format, format_version: fileSummary.format_version }
+				: null
+		};
+	}
+	return { filesError, fileSummary, fileBackups, manifestSummary: fileSummary };
 }
-export async function loadBackupHistory(url, fileSummary) {
+export async function loadBackupHistory(url, fileSummary, { local = true } = {}) {
 	const requestedPage = Number(url.searchParams.get('backup_page') ?? 1);
 	let backupPage = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
 	let history = await listBackupHistory({ offset: (backupPage - 1) * 50 });
@@ -71,8 +102,9 @@ export async function loadBackupHistory(url, fileSummary) {
 		backupPage = backupPages;
 		history = await listBackupHistory({ offset: (backupPage - 1) * 50 });
 	}
-	const backupHistory = history.backups;
-	const diagnostics = localPlatform.storageDiagnostics(fileSummary);
+	const backupHistory = local ? history.backups : sanitizeLanBackupHistory(history.backups);
+	const rawDiagnostics = localPlatform.storageDiagnostics(fileSummary);
+	const diagnostics = local ? rawDiagnostics : sanitizeLanDiagnostics(rawDiagnostics);
 	return {
 		backupHistory,
 		backupPage,
@@ -92,20 +124,21 @@ export const backupActions = {
 				});
 			await createManualBackup({ contents: String(contents) });
 		} catch (error) {
-			return actionFailure(error);
+			return actionFailure(event, error);
 		}
 		return settled(event, { backupSaved: true }, '/settings?saved=backup#backups');
 	},
-	filePairPrepare: async ({ request }) => {
+	filePairPrepare: async (event) => {
 		try {
-			const v = await request.formData();
+			const v = await event.request.formData();
+			const preview = await prepareBackupPairRestore({
+				file_backup_id: String(v.get('file_backup_id'))
+			});
 			return {
-				filePairPreview: await prepareBackupPairRestore({
-					file_backup_id: String(v.get('file_backup_id'))
-				})
+				filePairPreview: localBrowser(event) ? preview : sanitizeLanFilePairPreview(preview)
 			};
 		} catch (e) {
-			return fail(400, { fileError: e.code ? e.message : 'Coordinated preview failed.' });
+			return fileActionFailure(event, e, 'Coordinated preview failed.');
 		}
 	},
 	filePairRestore: async (event) => {
@@ -116,11 +149,11 @@ export const backupActions = {
 				confirm: v.get('confirm') === 'true'
 			});
 		} catch (e) {
-			return fail(400, {
-				fileError: e.code
-					? e.message
-					: 'Coordinated restore failed. Inspect recovery state before retrying.'
-			});
+			return fileActionFailure(
+				event,
+				e,
+				'Coordinated restore failed. Inspect recovery state before retrying.'
+			);
 		}
 		return settled(event, { restored: true }, '/settings?saved=restored#backups');
 	},
@@ -128,21 +161,22 @@ export const backupActions = {
 		try {
 			await createManualBackup({ contents: 'files' });
 		} catch (e) {
-			return fail(400, { fileError: e.code ? e.message : 'File backup failed. Check disk space.' });
+			return fileActionFailure(event, e, 'File backup failed. Check disk space.');
 		}
 		return settled(event, { fileBackupSaved: true }, '/settings?saved=file-backup#backups');
 	},
-	filePrepare: async ({ request }) => {
+	filePrepare: async (event) => {
 		try {
-			const v = await request.formData();
+			const v = await event.request.formData();
+			const preview = await prepareFileRestore({
+				backup_id: String(v.get('backup_id')),
+				mode: String(v.get('mode'))
+			});
 			return {
-				filePreview: await prepareFileRestore({
-					backup_id: String(v.get('backup_id')),
-					mode: String(v.get('mode'))
-				})
+				filePreview: localBrowser(event) ? preview : sanitizeLanFilePreview(preview)
 			};
 		} catch (e) {
-			return fail(400, { fileError: e.code ? e.message : 'File restore preview failed.' });
+			return fileActionFailure(event, e, 'File restore preview failed.');
 		}
 	},
 	fileRestore: async (event) => {
@@ -153,31 +187,31 @@ export const backupActions = {
 				confirm: v.get('confirm') === 'true'
 			});
 		} catch (e) {
-			return fail(400, {
-				fileError: e.code
-					? e.message
-					: 'File restore failed. Inspect recovery state before retrying.'
-			});
+			return fileActionFailure(
+				event,
+				e,
+				'File restore failed. Inspect recovery state before retrying.'
+			);
 		}
 		return settled(event, { restored: true }, '/settings?saved=restored#backups');
 	},
 	// Database-only backup and download action (retained for compatibility and tests; no UI form submits here).
-	download: async () => {
+	download: async (event) => {
 		let backup;
 		try {
 			backup = await createBackup();
 		} catch (error) {
-			return actionFailure(error);
+			return actionFailure(event, error);
 		}
 		redirect(303, `/settings/backups/${backup.backup_id}`);
 	},
 	// One-click export: create a coordinated database + files backup, then stream the verified ZIP.
-	exportSnapshot: async () => {
+	exportSnapshot: async (event) => {
 		let backup;
 		try {
 			backup = await createManualBackup({ contents: 'all' });
 		} catch (error) {
-			return actionFailure(error);
+			return actionFailure(event, error);
 		}
 		// createBackupPair identifies the set by its database artifact; the download route resolves
 		// that id together with contents=all into the three-entry ZIP.
@@ -192,13 +226,14 @@ export const backupActions = {
 				confirm: values.get('confirm') === 'true'
 			});
 		} catch (e) {
-			return actionFailure(e);
+			return actionFailure(event, e);
 		}
 		return settled(event, { backupDeleted: true }, '/settings?saved=backup-deleted#backups');
 	},
-	prepare: async ({ request }) => {
+	prepare: async (event) => {
 		try {
-			const values = await boundedForm(request);
+			const local = localBrowser(event);
+			const values = await boundedForm(event.request);
 			let backupId = values.get('backup_id');
 			const file = values.get('backup_file');
 			if (file && typeof file !== 'string' && file.size) {
@@ -220,20 +255,27 @@ export const backupActions = {
 						backupError:
 							'The file artifact is unavailable. Download its database archive and import it separately.'
 					});
+				const pairPreview = await prepareBackupPairRestore({
+					file_backup_id: fileId
+				});
 				return {
-					filePairPreview: await prepareBackupPairRestore({
-						file_backup_id: fileId
-					})
+					filePairPreview: local ? pairPreview : sanitizeLanFilePairPreview(pairPreview)
 				};
 			}
-			if (backupId.startsWith('files:'))
+			if (backupId.startsWith('files:')) {
+				const filePreview = await prepareFileRestore({
+					backup_id: backupId.slice(6),
+					mode: 'replace'
+				});
 				return {
-					filePreview: await prepareFileRestore({ backup_id: backupId.slice(6), mode: 'replace' })
+					filePreview: local ? filePreview : sanitizeLanFilePreview(filePreview)
 				};
+			}
 			if (backupId.startsWith('database:')) backupId = backupId.slice(9);
-			return { preview: await prepareRestore(backupId) };
+			const preview = await prepareRestore(backupId);
+			return { preview: local ? preview : sanitizeLanRestorePreview(preview) };
 		} catch (error) {
-			return actionFailure(error);
+			return actionFailure(event, error);
 		}
 	},
 	restore: async (event) => {
@@ -245,7 +287,7 @@ export const backupActions = {
 				values.get('confirm') === 'true'
 			);
 		} catch (error) {
-			return actionFailure(error);
+			return actionFailure(event, error);
 		}
 		return settled(
 			event,

@@ -2,6 +2,8 @@ import { fail } from '@sveltejs/kit';
 import { recoveryDocuments, recoverCopy } from '$lib/server/application.js';
 import { searchJobs } from '$lib/server/application.js';
 import { settled } from '$lib/server/settled.js';
+import { localBrowser } from '$lib/server/access-settings.js';
+import { publicFileError } from '$lib/server/files/store.js';
 export async function load({ params, url }) {
 	return {
 		documents: await recoveryDocuments(params.jobId),
@@ -26,7 +28,13 @@ export const actions = {
 				filename: v.filename
 			});
 		} catch (e) {
-			return fail(400, { fileError: e.code ? e.message : 'Recovery copy failed.' });
+			return fail(400, {
+				fileError: localBrowser(event)
+					? e?.code
+						? e.message
+						: 'Recovery copy failed.'
+					: publicFileError(e).message
+			});
 		}
 		return settled(
 			event,

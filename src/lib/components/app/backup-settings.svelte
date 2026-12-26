@@ -460,7 +460,7 @@
 	<details class="disclosure disclosure-quiet" open={Boolean(form?.fileError || uploadError)}>
 		<summary>Advanced file recovery</summary>
 		<div class="disclosure-body space-y-4">
-			{#if data.fileSummary}<p class="inset-surface p-3 font-mono text-sm break-all">
+			{#if data.fileSummary?.root}<p class="inset-surface p-3 font-mono text-sm break-all">
 					{data.fileSummary.root}
 				</p>{/if}
 			<Field

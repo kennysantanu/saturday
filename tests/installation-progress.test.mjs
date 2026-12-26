@@ -6,7 +6,10 @@ import {
 	createProgressGuard,
 	restartingStep,
 	uninstallStoppedStep,
-	timeoutError
+	timeoutError,
+	signinUpdateReturnUrl,
+	statusUnavailableMessage,
+	lanAccessUnavailableMessage
 } from '../src/lib/installation-progress.js';
 
 const json = (body, status = 200) => ({
@@ -303,4 +306,161 @@ test('password-login restart keeps restarting text clear of connectionLost, and 
 	assert.equal(timeoutReport.status, 'failed');
 	assert.equal(timeoutReport.update_view, null);
 	assert.equal(timeoutReport.connectionLost, false);
+});
+
+test('LAN scope polls /settings/installation?scope=update with bounded backoff, preserves last step during downtime, and navigates to sign-in on 401', async () => {
+	const requests = [];
+	const reports = [];
+	const navigations = [];
+	const waits = [];
+	let clock = 0;
+	const script = [
+		json({
+			scope: 'lan',
+			state: 'updating',
+			phase: 'backing_up',
+			title: 'Updating Saturday',
+			reason: 'Capturing verified database, files and extension recovery',
+			step: 'Capturing verified database, files and extension recovery',
+			operation: {
+				id: 'op-lan',
+				revision: 2,
+				operation: 'update',
+				status: 'backing_up',
+				step: 'Capturing verified database, files and extension recovery'
+			},
+			action: { kind: 'none' }
+		}),
+		new Error('socket closed 1'),
+		new Error('socket closed 2'),
+		new Error('socket closed 3'),
+		new Error('socket closed 4'),
+		json({ auth_required: true }, 401)
+	];
+	await pollInstallationProgress({
+		initial: active({ id: 'op-lan', revision: 1, step: 'Downloading and building' }),
+		passwordLogin: true,
+		scope: 'lan',
+		intervalMs: 1000,
+		maxBackoffMs: 5000,
+		downtimeUnavailableMs: 60_000,
+		request: async (path) => {
+			requests.push(path);
+			const next = script.shift();
+			if (next instanceof Error) throw next;
+			return next;
+		},
+		navigate: (url) => navigations.push(url),
+		report: (op) => reports.push(op),
+		wait: async (ms) => {
+			waits.push(ms);
+			clock += ms;
+		},
+		now: () => clock,
+		timeoutMs: 120_000
+	});
+	assert.ok(
+		requests.every((r) => r === '/settings/installation?scope=update'),
+		'LAN polling never touches /health or poll_url'
+	);
+	assert.deepEqual(waits, [1000, 1000, 2000, 4000, 5000, 5000], 'bounded exponential backoff');
+	const downReports = reports.filter((r) => r.connectionLost === true);
+	assert.ok(downReports.length >= 3);
+	for (const r of downReports) {
+		assert.equal(r.step, 'Capturing verified database, files and extension recovery');
+		assert.equal(r.lastConfirmedStep, 'Capturing verified database, files and extension recovery');
+		assert.equal(r.statusUnavailable, false);
+	}
+	assert.deepEqual(navigations, [signinUpdateReturnUrl]);
+});
+
+test('LAN scope reports Status unavailable when listener stays down and recovers when normal service returns', async () => {
+	const reports = [];
+	const navigations = [];
+	let clock = 0;
+	const script = [
+		new Error('down 1'),
+		new Error('down 2'),
+		new Error('down 3'),
+		json({
+			scope: 'lan',
+			state: 'ready',
+			phase: null,
+			title: 'Update ready',
+			reason: 'Saturday is ready on 0.1.9.',
+			step: null,
+			operation: {
+				id: 'op-lan-rec',
+				revision: 6,
+				operation: 'update',
+				status: 'complete',
+				step: 'Update ready'
+			},
+			action: { kind: 'check', label: 'Check for updates' }
+		})
+	];
+	await pollInstallationProgress({
+		initial: active({
+			id: 'op-lan-rec',
+			revision: 3,
+			step: 'Publishing verified code with retained previous build'
+		}),
+		passwordLogin: true,
+		scope: 'lan',
+		intervalMs: 1000,
+		maxBackoffMs: 4000,
+		downtimeUnavailableMs: 2500,
+		request: async () => {
+			const next = script.shift();
+			if (next instanceof Error) throw next;
+			return next;
+		},
+		navigate: (url) => navigations.push(url),
+		report: (op) => reports.push(op),
+		wait: async (ms) => {
+			clock += ms;
+		},
+		now: () => clock,
+		timeoutMs: 60_000
+	});
+	const unavailable = reports.find((r) => r.statusUnavailable === true);
+	assert.ok(unavailable, 'reports statusUnavailable once downtime threshold passes');
+	assert.equal(unavailable.connectionLost, true);
+	assert.equal(Boolean(unavailable.accessDenied), false);
+	assert.equal(
+		unavailable.lastConfirmedStep,
+		'Publishing verified code with retained previous build'
+	);
+	const final = reports.at(-1);
+	assert.equal(final.status, 'complete');
+	assert.equal(final.statusUnavailable, false);
+	assert.equal(final.connectionLost, false);
+	assert.equal(final.update_view?.state, 'ready');
+	assert.deepEqual(navigations, []);
+});
+
+test('LAN scope stops cleanly with accessDenied statusUnavailable on 403', async () => {
+	const reports = [];
+	const navigations = [];
+	let clock = 0;
+	await pollInstallationProgress({
+		initial: active({ id: 'op-lan-403', revision: 1, step: 'Preparing update' }),
+		passwordLogin: true,
+		scope: 'lan',
+		request: async () => json({ error: 'Forbidden' }, 403),
+		navigate: (url) => navigations.push(url),
+		report: (op) => reports.push(op),
+		wait: async (ms) => {
+			clock += ms;
+		},
+		now: () => clock
+	});
+	const final = reports.at(-1);
+	assert.equal(final.statusUnavailable, true);
+	assert.equal(final.accessDenied, true);
+	assert.equal(final.connectionLost, false);
+	assert.equal(final.statusUnavailableMessage, lanAccessUnavailableMessage);
+	assert.notEqual(final.statusUnavailableMessage, statusUnavailableMessage);
+	assert.equal(final.lastConfirmedStep, 'Preparing update');
+	assert.deepEqual(navigations, []);
 });

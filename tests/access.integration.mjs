@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
 const run = (file, args, env) =>
@@ -160,6 +161,28 @@ test('optional password UI gates private routes, supports login/logout/settings/
 		const settings = await get('/settings');
 		assert.equal(settings.status, 200);
 		assert.match(await settings.text(), /Enable password login/);
+		const passwordlessScope = await get(
+			'/settings/installation?scope=update',
+			a,
+			'application/json'
+		);
+		assert.equal(passwordlessScope.status, 200);
+		assert.equal(passwordlessScope.headers.get('cache-control'), 'no-store');
+		for (const badOrigin of [undefined, 'null', 'https://elsewhere.test']) {
+			const headers = {
+				cookie: a.header,
+				accept: 'application/json',
+				'content-type': 'application/x-www-form-urlencoded'
+			};
+			if (badOrigin !== undefined) headers.origin = badOrigin;
+			const denied = await fetch(base + '/settings?/startUpdate', {
+				method: 'POST',
+				headers,
+				body: new URLSearchParams({ check_id: 'x', confirm: 'true' }),
+				redirect: 'manual'
+			});
+			assert.equal(denied.status, 403, `loopback startUpdate origin ${String(badOrigin)} denied`);
+		}
 		const initialDb = await readFile(join(root, 'saturday.db'));
 		const enabled = await post('/settings?/password', {
 			operation: 'enable',
@@ -342,6 +365,79 @@ test('optional password UI gates private routes, supports login/logout/settings/
 			401
 		);
 		assert.equal((await post('/signin', { password: nextPassword })).status, 303);
+		// Fenced sign-in POST returns HTTP 409 with Updating, keeps safe return, then succeeds once fence clears.
+		const opStateDir = join(root, 'installation.state');
+		await mkdir(opStateDir, { recursive: true });
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: randomUUID(),
+				revision: 3,
+				installation_id: JSON.parse(setup.stdout).installation_id,
+				operation: 'update',
+				status: 'complete',
+				step: 'Installation ready',
+				started_at: new Date().toISOString(),
+				completed_at: new Date().toISOString()
+			})
+		);
+		const maintPath = join(root, 'server.state/maintenance.json');
+		await writeFile(
+			maintPath,
+			JSON.stringify({
+				format: 'saturday.maintenance',
+				version: 1,
+				installation_id: JSON.parse(setup.stdout).installation_id,
+				pid: process.pid,
+				token: 'f'.repeat(64),
+				persistent: false,
+				operation_id: randomUUID(),
+				phase: 'drain',
+				started_at: new Date().toISOString()
+			})
+		);
+		const fencedClient = jar();
+		const fencedHtml = await post(
+			'/signin?next=%2Fsettings%23updates',
+			{ password: nextPassword },
+			fencedClient
+		);
+		assert.equal(fencedHtml.status, 409);
+		assert.equal(fencedHtml.headers.get('cache-control'), 'no-store');
+		assert.match(await fencedHtml.text(), /Updating/);
+		assert.equal(fencedClient.header, '', 'fenced sign-in must not issue a session cookie');
+		const fencedEnhanced = await post(
+			'/signin?next=%2Fsettings%23updates',
+			{ password: nextPassword },
+			fencedClient,
+			{ accept: 'application/json', 'x-sveltekit-action': 'true' }
+		);
+		assert.equal(fencedEnhanced.status, 409);
+		assert.equal(fencedEnhanced.headers.get('cache-control'), 'no-store');
+		const fencedBody = await fencedEnhanced.json();
+		assert.equal(fencedBody.type, 'failure');
+		assert.equal(fencedBody.status, 409);
+		await rm(maintPath, { force: true });
+		const clearedSignin = await post(
+			'/signin?next=%2Fsettings%23updates',
+			{ password: nextPassword },
+			fencedClient
+		);
+		assert.equal(clearedSignin.status, 303);
+		assert.equal(clearedSignin.headers.get('location'), '/settings#updates');
+		const afterSigninSettings = await get('/settings', fencedClient);
+		assert.equal(afterSigninSettings.status, 200);
+		assert.match(await afterSigninSettings.text(), /Update ready/);
+		const authLoopbackScope = await get(
+			'/settings/installation?scope=update',
+			fencedClient,
+			'application/json'
+		);
+		assert.equal(authLoopbackScope.status, 200);
+		assert.equal((await authLoopbackScope.json()).state, 'ready');
+		await rm(join(opStateDir, 'operation.json'), { force: true });
 		const timeout = await run('scripts/access.mjs', ['timeout', '--hours', '2'], env);
 		assert.equal(timeout.code, 0, timeout.stdout + timeout.stderr);
 		assert.equal(JSON.parse(timeout.stdout).server_stopped, true);

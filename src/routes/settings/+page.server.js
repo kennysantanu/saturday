@@ -15,6 +15,8 @@ import {
 import { localCapabilities, localPlatform } from '$lib/server/platform.js';
 import { ServiceError, ValidationError } from '$lib/server/validation.js';
 import { sameOrigin } from '$lib/server/access-settings.js';
+import { updateAccess } from '$lib/server/access-auth.js';
+import { sanitizeLanSettingsData } from '$lib/server/settings-filter.js';
 import { fail } from '@sveltejs/kit';
 import { assistantConfiguration, getInstallation } from '$lib/server/installation.js';
 import { existsSync } from 'node:fs';
@@ -29,21 +31,30 @@ const { loginStartupStatus } = localPlatform;
 export async function load(event) {
 	const { setHeaders, url } = event;
 	setHeaders({ 'x-saturday-build': buildInfo.id });
-	const files = await loadFileStore();
+	const accessState = loadAccess(event);
+	const local = Boolean(accessState.access?.local);
+	const files = await loadFileStore({ local });
 	const extensionSettings = await loadExtensionSettings();
 	const server = loadServer(event);
-	const databasePath = getDatabasePath();
 	const installation = getInstallation();
-	const nodePath = installation.node_path;
-	const mcpPath = join(getProjectRoot(), 'build', 'mcp', 'index.js');
-	const config = assistantConfiguration(installation);
-	const backups = await loadBackupHistory(url, files.fileSummary);
-	const accessState = loadAccess(event);
+	const backups = await loadBackupHistory(url, files.manifestSummary ?? files.fileSummary, {
+		local
+	});
 	const authorizedLoopback = Boolean(
-		accessState.access?.local && accessState.access?.authenticated && server.controlsAvailable
+		local && accessState.access?.authenticated && server.controlsAvailable
 	);
+	let updateScope = authorizedLoopback ? 'local' : 'none';
+	if (!local) {
+		try {
+			const auth = updateAccess(event, { write: false, installation });
+			if (auth.allowed && auth.scope === 'lan') updateScope = 'lan';
+		} catch {
+			updateScope = 'none';
+		}
+	}
 	const installationState = await loadInstallationState(installation, server, {
 		authorizedLoopback,
+		updateScope,
 		network: accessState.network
 	});
 	let workflowStages = [],
@@ -66,6 +77,41 @@ export async function load(event) {
 				job: await listTags({ collection: 'job' }),
 				person: await listTags({ collection: 'person' })
 			};
+	const loginStartup = await loginStartupStatus();
+	const pdfStatus = await pdfReadiness();
+	if (!local) {
+		return sanitizeLanSettingsData({
+			navigationSettings,
+			tagCollections,
+			access: accessState.access,
+			workflowStages,
+			workflowError,
+			network: accessState.network,
+			server,
+			setupRequired: !installation.descriptor_path,
+			installationMode: installation.mode,
+			loginStartup,
+			extensionsEnabled: extensionSettings.extensionsEnabled,
+			extensionsError: extensionSettings.extensionsError,
+			diagnostics: backups.diagnostics,
+			backupHistory: backups.backupHistory,
+			backupPage: backups.backupPage,
+			backupPages: backups.backupPages,
+			backupTotal: backups.backupTotal,
+			applicationVersion,
+			buildInfo,
+			storageCompatibility,
+			filesError: files.filesError,
+			fileSummary: files.fileSummary,
+			capabilities: localCapabilities,
+			fileBackups: files.fileBackups,
+			pdfStatus,
+			updateView: updateScope === 'lan' ? installationState.updateView : null
+		});
+	}
+	const databasePath = getDatabasePath();
+	const mcpPath = join(getProjectRoot(), 'build', 'mcp', 'index.js');
+	const config = assistantConfiguration(installation);
 	return {
 		navigationSettings,
 		tagCollections,
@@ -95,8 +141,10 @@ export async function load(event) {
 		extensionsError: extensionSettings.extensionsError,
 		diagnostics: backups.diagnostics,
 		installation,
+		setupRequired: !installation.descriptor_path,
+		installationMode: installation.mode,
 		server,
-		loginStartup: await loginStartupStatus(),
+		loginStartup,
 		folderSupported: ['darwin', 'win32', 'linux'].includes(process.platform),
 		backupHistory: backups.backupHistory,
 		backupPage: backups.backupPage,
@@ -110,7 +158,7 @@ export async function load(event) {
 		fileSummary: files.fileSummary,
 		capabilities: localCapabilities,
 		fileBackups: files.fileBackups,
-		pdfStatus: await pdfReadiness(),
+		pdfStatus,
 		mcpPath,
 		mcpReady: existsSync(mcpPath),
 		configuration: config.json,
