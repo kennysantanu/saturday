@@ -22,7 +22,8 @@ export function GET() {
 				installation_id: installation.installation_id,
 				build: buildInfo,
 				server_generation: process.env.SATURDAY_SERVER_GENERATION ?? null,
-				allow_lan: process.env.SATURDAY_RUNNING_ALLOW_LAN === 'true'
+				allow_lan: process.env.SATURDAY_RUNNING_ALLOW_LAN === 'true',
+				storage: { ok: true }
 			},
 			{ headers: { 'cache-control': 'no-store' } }
 		);

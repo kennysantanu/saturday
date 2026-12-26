@@ -26,8 +26,12 @@ function candidate({ root, commit, verifiedCommit, tag }) {
 	const lock = JSON.parse(readFileSync(resolve(root, 'package-lock.json'), 'utf8'));
 	if (pkg.version !== lock.version || pkg.version !== lock.packages?.['']?.version)
 		throw new Error('Package and lockfile versions disagree.');
-	if (pkg.saturday?.access_api !== 1 || pkg.saturday?.lan_api !== 1)
-		throw new Error('Invalid access/LAN compatibility declarations.');
+	if (
+		pkg.saturday?.access_api !== 1 ||
+		pkg.saturday?.lan_api !== 1 ||
+		pkg.saturday?.strict_port_api !== 1
+	)
+		throw new Error('Invalid access/LAN/strict-port compatibility declarations.');
 	if (
 		!isDeepStrictEqual(pkg.saturday?.storage, {
 			database: storageCompatibility.database,

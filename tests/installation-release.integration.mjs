@@ -66,6 +66,7 @@ test(
 							version === '0.1.4' ? 3 : migrated ? 2 : 1;
 						data.saturday.lan_api = version === '0.1.5' ? 0 : 1;
 						data.saturday.access_api = version === '0.1.6' ? 0 : 1;
+						data.saturday.strict_port_api = 1;
 					}
 					if (version === '0.1.3' && file === 'package.json')
 						data.scripts.build = 'node -e "process.exit(19)"';
@@ -252,19 +253,25 @@ test(
 				return r.json();
 			}
 			async function terminal() {
+				let last = null;
 				for (let i = 0; i < 1200; i++) {
 					try {
 						const value = JSON.parse(
 							await fs.readFile(join(root, 'installation/installation.state/operation.json'))
 						);
-						if (['complete', 'failed', 'interrupted'].includes(value.status)) {
+						last = value;
+						if (
+							['complete', 'failed', 'interrupted', 'restart_failed', 'recovery_required'].includes(
+								value.status
+							)
+						) {
 							// Terminal status is saved before the controller finishes restart and releases admission.
 							if (!existsSync(join(root, 'installation/installation.state/lock'))) return value;
 						}
 					} catch {}
 					await new Promise((r) => setTimeout(r, 100));
 				}
-				throw new Error('Update did not finish.');
+				throw new Error(`Update did not finish. Last state: ${JSON.stringify(last)}`);
 			}
 			for (const [version, password] of [
 				['0.1.1', null],
@@ -283,6 +290,17 @@ test(
 						(await action('lan', { operation: 'enable', confirm: 'true' })).type,
 						'success'
 					);
+					const beforeGen = (await (await fetch(url + '/health')).json()).server_generation;
+					assert.equal((await action('serverControl', { operation: 'restart' })).type, 'success');
+					for (let i = 0; i < 150; i++) {
+						try {
+							const h = await (await fetch(url + '/health')).json();
+							if (h.status === 'ready' && h.server_generation !== beforeGen && h.allow_lan === true)
+								break;
+						} catch {}
+						await new Promise((r) => setTimeout(r, 100));
+					}
+					await settings(password);
 					baseline = await Promise.all(dataPaths.map((p) => fs.readFile(p)));
 				}
 				state.selected = version;

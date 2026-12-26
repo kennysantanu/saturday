@@ -1,7 +1,7 @@
 {
 	"name": "saturday",
 	"private": true,
-	"version": "0.1.7",
+	"version": "0.1.8",
 	"type": "module",
 	"engines": {
 		"node": ">=22.13.0"
@@ -93,6 +93,7 @@
 		"installation_api": 1,
 		"access_api": 1,
 		"lan_api": 1,
+		"strict_port_api": 1,
 		"node_minimum": "22.13.0",
 		"storage": {
 			"database": {

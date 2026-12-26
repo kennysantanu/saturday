@@ -1,8 +1,12 @@
 import { capabilityNames, requireCapability } from '../application/capabilities.js';
 import {
 	checkUpdates,
+	readUpdateView,
 	queueOperation,
+	queueCheckedUpdate,
+	retryUpdateStart,
 	operationStatus,
+	inspectLiveSetup,
 	installedCheck,
 	listBranches,
 	branchCompatibility,
@@ -36,8 +40,12 @@ const local =
 // These guards supplement the browser adapter's session/origin/local ownership checks.
 export const localPlatform = Object.freeze({
 	checkUpdates: local('host.installation', checkUpdates),
+	readUpdateView: local('host.installation', readUpdateView),
 	queueOperation: local('host.installation', queueOperation),
+	queueCheckedUpdate: local('host.installation', queueCheckedUpdate),
+	retryUpdateStart: local('host.installation', retryUpdateStart),
 	operationStatus: local('host.installation', operationStatus),
+	inspectLiveSetup: local('host.installation', inspectLiveSetup),
 	installedCheck: local('host.installation', installedCheck),
 	listBranches: local('host.installation', listBranches),
 	branchCompatibility: local('host.installation', branchCompatibility),

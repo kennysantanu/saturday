@@ -20,6 +20,7 @@ import {
 	resolveNpmCli
 } from '../src/lib/server/installation.js';
 import { initializeAccessSettings } from '../src/lib/server/access-settings.js';
+import { startProcessIdentityListener } from '../src/lib/server/process-leases.js';
 import { storageCompatibility } from '../src/lib/server/compatibility.js';
 import { readBuildInfo } from './build-info.mjs';
 import { removeIncompleteChrome } from './pdf-cache.mjs';
@@ -27,6 +28,10 @@ let json = process.argv.includes('--json'),
 	config,
 	path,
 	release,
+	liveSetupIdentity,
+	liveSetupIdentityPath = process.env.SATURDAY_LIVE_SETUP_IDENTITY_PATH
+		? resolve(process.env.SATURDAY_LIVE_SETUP_IDENTITY_PATH)
+		: null,
 	log = '';
 const say = (value) => {
 	process.stderr.write(value + '\n');
@@ -60,6 +65,17 @@ try {
 	await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
 	release = await acquireDirectoryLock(`${path}.lock`, { attempts: 0 });
 	if (!release) throw new Error('Another setup is running for this installation.');
+	if (liveSetupIdentityPath && process.env.SATURDAY_SETUP_STAGING !== '1') {
+		liveSetupIdentity = await startProcessIdentityListener();
+		await atomicJson(liveSetupIdentityPath, {
+			pid: liveSetupIdentity.pid,
+			instance_id: liveSetupIdentity.instance_id,
+			identity_port: liveSetupIdentity.identity_port,
+			secret: liveSetupIdentity.secret,
+			operation_id: process.env.SATURDAY_LIVE_SETUP_OPERATION_ID || null,
+			started_at: new Date().toISOString()
+		});
+	}
 	if (existsSync(path)) {
 		process.env.SATURDAY_INSTALLATION_PATH = path;
 		config = getInstallation();
@@ -278,6 +294,12 @@ try {
 	} catch {
 		process.stderr.write('Setup log could not be written. Check disk space and permissions.\n');
 	} finally {
+		if (liveSetupIdentity) {
+			await liveSetupIdentity.close();
+		}
+		if (liveSetupIdentityPath) {
+			await fs.rm(liveSetupIdentityPath, { force: true }).catch(() => {});
+		}
 		await release?.();
 	}
 }

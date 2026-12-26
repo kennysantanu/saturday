@@ -723,12 +723,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 				);
 			}
 		}
-		const { checkUpdates, operationStatus, queueOperation, executeOperation, connectedClients } =
-			operations || {};
+		const {
+			checkUpdates,
+			operationStatus,
+			queueOperation,
+			queueCheckedUpdate,
+			retryUpdateStart,
+			executeOperation,
+			connectedClients
+		} = operations || {};
 		let result;
 		if (action === 'check') result = await checkUpdates();
 		else if (action === 'status') result = operationStatus();
-		else if (action === 'execute') {
+		else if (action === 'retry-start') {
+			result = await retryUpdateStart({ operationId: values['operation-id'] });
+		} else if (action === 'execute') {
 			await executeOperation(values['operation-id'], { downloadSource, copySource, run });
 			result = operationStatus();
 		} else if (action === 'update' && !values['check-id']) {
@@ -766,15 +775,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 				if (target.compare_url) say(`Changes: ${target.compare_url}`);
 				if (target.notes) say(`Notes:\n${target.notes.slice(0, 2000)}`);
 				if (values.confirm && (await confirmUpdate(label, values.json))) {
-					result = await waitForOperation(
-						await queueOperation('update', {
-							check_id: check.id,
-							confirm: true,
-							retry_pdf: values['retry-pdf']
-						}),
-						values.background,
-						operationStatus
-					);
+					const queued = queueCheckedUpdate
+						? await queueCheckedUpdate({
+								checkId: check.id,
+								confirm: true,
+								waitForDisconnect: false,
+								retryPdf: values['retry-pdf']
+							})
+						: await queueOperation('update', {
+								check_id: check.id,
+								confirm: true,
+								retry_pdf: values['retry-pdf']
+							});
+					result = await waitForOperation(queued, values.background, operationStatus);
 				} else {
 					say(
 						`Update not started. To install this reviewed check within 15 minutes, run:\nnode scripts/install.mjs update${values.installation ? ` --installation "${resolve(values.installation)}"` : ''} --check-id ${check.id} --confirm`
@@ -783,19 +796,36 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 				}
 			}
 		} else if (['update', 'repair', 'uninstall'].includes(action)) {
-			result = await queueOperation(action, {
-				check_id: values['check-id'],
-				confirm: values.confirm,
-				delete_data: values['delete-data'],
-				source: values.source,
-				retry_pdf: values['retry-pdf']
-			});
-			result = await waitForOperation(result, values.background, operationStatus);
+			const queued =
+				action === 'update' && queueCheckedUpdate
+					? await queueCheckedUpdate({
+							checkId: values['check-id'],
+							confirm: values.confirm,
+							waitForDisconnect: false,
+							retryPdf: values['retry-pdf']
+						})
+					: await queueOperation(action, {
+							check_id: values['check-id'],
+							confirm: values.confirm,
+							delete_data: values['delete-data'],
+							source: values.source,
+							retry_pdf: values['retry-pdf']
+						});
+			result = await waitForOperation(queued, values.background, operationStatus);
 		} else if (action === 'install') result = await install(values);
-		else throw new Error('Use install/check/update/repair/uninstall/status.');
+		else throw new Error('Use install/check/update/repair/uninstall/retry-start/status.');
 		if (values.json) console.log(JSON.stringify(result));
 		// The update prompt already summarized its check.
-		else if (action === 'check' || result?.format !== 'saturday.update-check')
+		else if (result?.status === 'restart_failed') {
+			const built =
+				result.committed_target?.release ||
+				result.committed_target?.version ||
+				result.committed_target?.id ||
+				'the installed build';
+			say(
+				`Installed ${built}, but restart verification failed: ${result.error || result.step}. Retry with: node scripts/install.mjs retry-start --operation-id ${result.id}`
+			);
+		} else if (action === 'check' || result?.format !== 'saturday.update-check')
 			say(result?.url ? `Saturday is ready at ${result.url}.` : JSON.stringify(result));
 	} catch (e) {
 		if (process.argv.includes('--json'))

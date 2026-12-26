@@ -6,6 +6,7 @@ export {
 	PREVIOUS_BUILDS_RETAINED,
 	operationPaths,
 	operationStatus,
+	inspectLiveSetup,
 	installedCheck,
 	codeFingerprint,
 	localCodeState
@@ -14,7 +15,8 @@ export {
 	prepareRuntime,
 	developmentHold,
 	selectTarget,
-	checkUpdates
+	checkUpdates,
+	readUpdateView
 } from './installation/update.js';
 export {
 	listBranches,
@@ -28,6 +30,8 @@ export {
 export { ownedRemovalTargets, assertSafeRemoval, resetLiveData } from './installation/removal.js';
 export {
 	queueOperation,
+	queueCheckedUpdate,
+	retryUpdateStart,
 	queueBranchSwitch,
 	blockingClientLeases,
 	formatAssistantConnectionNotice,

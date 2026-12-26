@@ -24,7 +24,22 @@ if (descriptorIndex >= 0) {
 const json = args.includes('--json');
 try {
 	if (args[0] === '--supervise') {
-		await runSupervisor(Number(args[1]));
+		const port = Number(args[1]);
+		let strictPort = false;
+		let expectedLan;
+		for (let i = 2; i < args.length; i++) {
+			if (args[i] === '--strict-port') {
+				strictPort = true;
+			} else if (args[i] === '--expected-lan') {
+				const raw = args[++i];
+				if (raw !== 'true' && raw !== 'false')
+					throw new Error('--expected-lan requires true or false.');
+				expectedLan = raw === 'true';
+			} else {
+				throw new Error(`Unknown supervisor option: ${args[i]}`);
+			}
+		}
+		await runSupervisor(port, { strictPort, expectedLan });
 	} else {
 		const action = args.find((a) => !a.startsWith('--')) ?? 'start';
 		if (

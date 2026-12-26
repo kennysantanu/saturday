@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -177,10 +177,99 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 		});
 		assert.equal(workflowChange.status, 200, 'workflow data controls remain available on LAN');
 		assert(workflowChange.text.includes('LAN workflow stage'));
+		// Plant a saved operation receipt on disk to verify remote Settings loaders never leak receipt fields.
+		const opStateDir = join(root, 'installation.state');
+		await mkdir(opStateDir, { recursive: true });
+		const plantedGeneration = '99999999-8888-4777-8666-555555555555';
+		const plantedCommit = 'd'.repeat(40);
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+				revision: 7,
+				installation_id: setup.installation_id,
+				pid: process.pid,
+				operation: 'update',
+				status: 'restart_failed',
+				check_id: '11111111-2222-4333-8444-555555555555',
+				consumed_check_id: '11111111-2222-4333-8444-555555555555',
+				step: 'Port occupied',
+				error: 'Port occupied',
+				error_code: 'PORT_OCCUPIED',
+				previous_build: { version: '0.1.7', id: 'dev.000000000000', commit: '0'.repeat(40) },
+				target_build: {
+					version: '0.1.8',
+					id: `dev.${plantedCommit.slice(0, 12)}`,
+					commit: plantedCommit
+				},
+				committed_target: {
+					version: '0.1.8',
+					id: `dev.${plantedCommit.slice(0, 12)}`,
+					commit: plantedCommit
+				},
+				original_endpoint: { port, allowLan: true, generation: plantedGeneration },
+				publication: { outcome: 'committed', committed_at: new Date().toISOString() },
+				readiness: { verified: false, error: 'Port occupied', attempts: 2 },
+				live_setup: { pid: process.pid, started_at: new Date().toISOString() },
+				poll_url: 'http://127.0.0.1:41234/status?id=planted',
+				started_at: new Date().toISOString(),
+				completed_at: new Date().toISOString()
+			})
+		);
+		const forbiddenRemoteReceiptStrings = [
+			'updateView',
+			'liveSetupActive',
+			'serverGeneration',
+			'original_endpoint',
+			'publication',
+			'readiness',
+			'live_setup',
+			'live_setup_active',
+			'previous_build',
+			'target_build',
+			'committed_target',
+			'consumed_check_id',
+			plantedGeneration,
+			plantedCommit
+		];
 		const phoneSettings = await http(lan, '/settings');
 		assert.equal(phoneSettings.status, 200);
 		assert.ok(
 			!(phoneSettings.headers['set-cookie'] ?? []).some((c) => c.startsWith('saturday-control-'))
+		);
+		assert.equal(
+			phoneSettings.text.includes('data-update-status-region'),
+			false,
+			'remote passwordless Settings HTML excludes updateView'
+		);
+		for (const needle of forbiddenRemoteReceiptStrings) {
+			assert.equal(
+				phoneSettings.text.includes(needle),
+				false,
+				`remote passwordless Settings HTML excludes ${needle}`
+			);
+		}
+		const phoneData = await http(lan, '/settings/__data.json', {
+			headers: { accept: 'application/json' }
+		});
+		assert.equal(phoneData.status, 200);
+		for (const needle of forbiddenRemoteReceiptStrings) {
+			assert.equal(
+				phoneData.text.includes(needle),
+				false,
+				`remote passwordless framework data excludes ${needle}`
+			);
+		}
+		const localData = await http(local, '/settings/__data.json', {
+			headers: { accept: 'application/json' }
+		});
+		assert.equal(localData.status, 200);
+		assert.equal(
+			localData.text.includes('updateView'),
+			true,
+			'authorized loopback framework data includes updateView'
 		);
 		await desktop.goto(local + '/settings#lan', { waitUntil: 'networkidle0' });
 		await desktop.evaluate(() =>
@@ -218,6 +307,8 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 				['/settings?/loginStartup', {}],
 				['/settings?/openFolder', {}],
 				['/settings?/checkUpdates', {}],
+				['/settings?/startUpdate', { check_id: 'x', confirm: 'true' }],
+				['/settings?/retryUpdateStart', { operation_id: 'x' }],
 				['/settings?/installationOperation', { operation: 'uninstall', confirm: 'true' }]
 			])
 				assert.equal(
@@ -258,6 +349,39 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			),
 			false
 		);
+		// Signed-in remote Settings HTML and framework data exclude updateView and host update receipt details; Updates remain loopback-only.
+		assert.equal(
+			await phone.evaluate(() => Boolean(document.querySelector('[data-update-status-region]'))),
+			false,
+			'signed-in remote Settings HTML excludes updateView'
+		);
+		const signedInPhoneCookie = (await phone.cookies())
+			.map((c) => `${c.name}=${c.value}`)
+			.join('; ');
+		const signedInRemoteHtml = await http(lan, '/settings', {
+			headers: { cookie: signedInPhoneCookie }
+		});
+		assert.equal(signedInRemoteHtml.status, 200);
+		assert.equal(signedInRemoteHtml.text.includes('data-update-status-region'), false);
+		for (const needle of forbiddenRemoteReceiptStrings) {
+			assert.equal(
+				signedInRemoteHtml.text.includes(needle),
+				false,
+				`signed-in remote Settings HTML excludes ${needle}`
+			);
+		}
+		const signedInRemoteData = await http(lan, '/settings/__data.json', {
+			headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
+		});
+		assert.equal(signedInRemoteData.status, 200);
+		for (const needle of forbiddenRemoteReceiptStrings) {
+			assert.equal(
+				signedInRemoteData.text.includes(needle),
+				false,
+				`signed-in remote framework data excludes ${needle}`
+			);
+		}
+		await rm(join(opStateDir, 'operation.json'), { force: true });
 		assert.equal(
 			await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
 			true
@@ -387,6 +511,18 @@ test('LAN startup chooses a free port across all interfaces and keeps supervisor
 		);
 		env.SATURDAY_INSTALLATION_PATH = setup.descriptor_path;
 		await run('scripts/access.mjs', 'lan', '--enable', '--confirm');
+		// Strict LAN update launch on occupied interface port fails without fallback and preserves listener.
+		await exec(
+			process.execPath,
+			['scripts/start.mjs', '--supervise', String(port), '--strict-port', '--expected-lan', 'true'],
+			{ env, maxBuffer: 1024 * 1024 }
+		);
+		const strictRecord = JSON.parse(await readFile(join(root, 'server.state', 'server.json')));
+		assert.equal(strictRecord.status, 'failed');
+		assert.equal(strictRecord.error_code, 'PORT_OCCUPIED');
+		assert.equal(strictRecord.port, port);
+		assert.equal(occupied.listening, true, 'unrelated LAN listener survives strict failure');
+
 		const started = await run('scripts/start.mjs', '--background', '--json');
 		assert.notEqual(Number(new URL(started.url).port), port);
 		assert.equal(started.allow_lan, true);

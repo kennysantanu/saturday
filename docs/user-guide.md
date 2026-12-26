@@ -239,7 +239,7 @@ If you forget the password, follow [Locked out of Saturday](installation-guide.m
 
 ## Installation and server settings
 
-Use the desktop shortcut to reopen Saturday. Settings provides server controls, optional startup at login, and manual update/repair/uninstall. See the installation guide for:
+Use the desktop shortcut to reopen Saturday. Settings provides server controls, optional startup at login, and manual update/repair/uninstall on the host computer. **Settings → Updates** shows one status region with your installed version and commit, any available or blocked update reason, step-by-step progress during an update, **Check status again** if the connection drops while polling, **Retry start** if an installed update did not finish restarting, or **Repair now** if an operation was interrupted partway. Refreshing or reopening Settings reads the saved result without repeating an update. See the installation guide for:
 
 - [Installation and requirements](installation-guide.md#requirements)
 - [Open, stop, and restart](installation-guide.md#open-stop-and-restart)

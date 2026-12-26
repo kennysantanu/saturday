@@ -106,52 +106,92 @@ function installExitHook(registry) {
 	process.on('exit', cleanupOwnedLeasesSync);
 }
 
-function createIdentityListener(entry) {
+function attachIdentitySocketHandler(socket, { pid, instance_id, secret }) {
+	socket.unref();
+	socket.setTimeout(PROBE_TIMEOUT_MS);
+	let buffer = Buffer.alloc(0);
+	let handled = false;
+	const failSocket = () => {
+		if (!socket.destroyed) socket.destroy();
+	};
+	socket.on('timeout', failSocket);
+	socket.on('error', failSocket);
+	socket.on('data', (chunk) => {
+		if (handled || buffer.length + chunk.length > MAX_FRAME_BYTES) {
+			failSocket();
+			return;
+		}
+		buffer = Buffer.concat([buffer, chunk]);
+		const newlineIdx = buffer.indexOf(0x0a);
+		if (newlineIdx === -1) return;
+		if (newlineIdx !== buffer.length - 1) {
+			failSocket();
+			return;
+		}
+		handled = true;
+		const line = buffer.subarray(0, newlineIdx).toString('utf8').replace(/\r$/, '');
+		const match = /^SATURDAY-LEASE-V2 ([0-9a-f]{64})$/.exec(line);
+		if (!match) {
+			failSocket();
+			return;
+		}
+		const hmac = computeLeaseHmac(secret, match[1], pid, instance_id);
+		const response =
+			JSON.stringify({
+				v: LEASE_VERSION,
+				pid,
+				instance_id,
+				hmac
+			}) + '\n';
+		if (Buffer.byteLength(response, 'utf8') > MAX_FRAME_BYTES) {
+			failSocket();
+			return;
+		}
+		socket.end(response);
+	});
+}
+
+export function startProcessIdentityListener() {
+	const identity = {
+		pid: process.pid,
+		instance_id: randomUUID(),
+		secret: randomBytes(32).toString('hex')
+	};
 	return new Promise((resolveListen, rejectListen) => {
-		const server = createServer((socket) => {
-			socket.unref();
-			socket.setTimeout(PROBE_TIMEOUT_MS);
-			let buffer = Buffer.alloc(0);
-			let handled = false;
-			const failSocket = () => {
-				if (!socket.destroyed) socket.destroy();
-			};
-			socket.on('timeout', failSocket);
-			socket.on('error', failSocket);
-			socket.on('data', (chunk) => {
-				if (handled || buffer.length + chunk.length > MAX_FRAME_BYTES) {
-					failSocket();
-					return;
+		const server = createServer((socket) => attachIdentitySocketHandler(socket, identity));
+		const onStartupError = (error) => rejectListen(error);
+		server.once('error', onStartupError);
+		server.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
+			server.removeListener('error', onStartupError);
+			server.unref();
+			const address = server.address();
+			if (!address || typeof address === 'string' || !Number.isInteger(address.port)) {
+				server.close(() => rejectListen(new Error('Invalid process identity listener address.')));
+				return;
+			}
+			let closed = false;
+			resolveListen({
+				...identity,
+				identity_port: address.port,
+				close() {
+					if (closed) return Promise.resolve();
+					closed = true;
+					return new Promise((resolveClose) => {
+						try {
+							server.close(() => resolveClose());
+						} catch {
+							resolveClose();
+						}
+					});
 				}
-				buffer = Buffer.concat([buffer, chunk]);
-				const newlineIdx = buffer.indexOf(0x0a);
-				if (newlineIdx === -1) return;
-				if (newlineIdx !== buffer.length - 1) {
-					failSocket();
-					return;
-				}
-				handled = true;
-				const line = buffer.subarray(0, newlineIdx).toString('utf8').replace(/\r$/, '');
-				const match = /^SATURDAY-LEASE-V2 ([0-9a-f]{64})$/.exec(line);
-				if (!match) {
-					failSocket();
-					return;
-				}
-				const hmac = computeLeaseHmac(entry.secret, match[1], entry.pid, entry.instance_id);
-				const response =
-					JSON.stringify({
-						v: LEASE_VERSION,
-						pid: entry.pid,
-						instance_id: entry.instance_id,
-						hmac
-					}) + '\n';
-				if (Buffer.byteLength(response, 'utf8') > MAX_FRAME_BYTES) {
-					failSocket();
-					return;
-				}
-				socket.end(response);
 			});
 		});
+	});
+}
+
+function createIdentityListener(entry) {
+	return new Promise((resolveListen, rejectListen) => {
+		const server = createServer((socket) => attachIdentitySocketHandler(socket, entry));
 
 		const onStartupError = (error) => {
 			rejectListen(error);
