@@ -2067,3 +2067,346 @@ test('Chrome journey: Settings Updates Advanced disclosure, warnings, download g
 		await fsp.rm(managed.root, { recursive: true, force: true });
 	}
 });
+
+test('Chrome journey: Updates one-status region, same-version dev, restart_failed, lost POST recovery, keyboard focus, narrow/200% zoom, and JS off', async () => {
+	assert.ok(
+		existsSync(await puppeteer.executablePath()),
+		'Managed Chrome is required; a skipped browser journey is not a pass.'
+	);
+	const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+	const shaInstalled = '1'.repeat(40);
+	const shaNewer = '2'.repeat(40);
+	const managed = await setupManagedWebFixture('saturday-web-updates-');
+	const fixturePath = join(managed.root, 'updates.json');
+	const opStateDir = join(managed.root, 'installation.state');
+	const writeFixture = (obj) => fsp.writeFile(fixturePath, JSON.stringify(obj));
+	await writeFixture({
+		branches: [
+			{ name: 'main', commit: { sha: shaInstalled } },
+			{ name: 'dev', commit: { sha: shaNewer } }
+		],
+		refs: { main: shaInstalled, dev: shaNewer },
+		compare: { [`${shaInstalled}...${shaNewer}`]: 'ahead' },
+		commits: {
+			[shaInstalled]: { package: pkg },
+			[shaNewer]: { package: pkg }
+		}
+	});
+	const desc = JSON.parse(await fsp.readFile(managed.descriptor, 'utf8'));
+	desc.build = { id: `dev.${shaInstalled.slice(0, 12)}`, commit: shaInstalled, dirty: false };
+	desc.tracking_ref = 'dev';
+	await fsp.writeFile(managed.descriptor, JSON.stringify(desc, null, 2));
+
+	const port = await allocatePort();
+	const token = randomBytes(32).toString('hex');
+	let server = await launchWebProcess({
+		cwd: managed.app,
+		descriptor: managed.descriptor,
+		port,
+		token,
+		fixturePath
+	});
+	let browser;
+	const pageErrors = [];
+	try {
+		browser = await puppeteer.launch({ headless: true, protocolTimeout: 15000 });
+		const page = await browser.newPage();
+		page.setDefaultTimeout(12000);
+		page.setDefaultNavigationTimeout(12000);
+		page.on('pageerror', (e) => pageErrors.push(e.message));
+		await page.setViewport({ width: 1280, height: 900 });
+
+		const assertSingleNotice = async (expectedState) => {
+			const info = await page.$eval('#updates', (el) => {
+				const region = el.querySelector('[data-update-status-region]');
+				const notices = region ? region.querySelectorAll('[role="status"], [role="alert"]') : [];
+				return {
+					state: region?.getAttribute('data-update-state') || null,
+					count: notices.length,
+					text: region?.textContent || ''
+				};
+			});
+			assert.equal(info.count, 1, `expected exactly one notice in state ${expectedState}`);
+			assert.equal(info.state, expectedState);
+			return info.text;
+		};
+
+		// 1. Idle state: one notice, installed version + short commit shown.
+		await page.goto(`${server.base}/settings#updates`, { waitUntil: 'networkidle0' });
+		const idleText = await assertSingleNotice('idle');
+		assert.ok(idleText.includes('Not checked yet'));
+		const installedLine = await page.$eval('#updates .status-value', (e) => e.textContent || '');
+		assert.ok(installedLine.includes(pkg.version));
+		assert.ok(installedLine.includes(shaInstalled.slice(0, 12)));
+
+		// 2. Check for updates -> same-version dev with ancestry ahead -> "Newer dev build available".
+		await Promise.all([
+			page.waitForResponse((r) => r.url().includes('?/checkUpdates')),
+			page.locator('#updates button::-p-text(Check for updates)').click()
+		]);
+		await page.waitForFunction(
+			() =>
+				document
+					.querySelector('#updates [data-update-status-region]')
+					?.getAttribute('data-update-state') === 'available'
+		);
+		const availText = await assertSingleNotice('available');
+		assert.ok(availText.includes('Newer dev build available'));
+		assert.ok(availText.includes(shaNewer.slice(0, 12)));
+		assert.ok(
+			await page.$('#updates button::-p-text(Repair installation)'),
+			'available state keeps Repair installation available'
+		);
+
+		// 2b. Proven-unchanged pre-publication interruption shows "Update interrupted before changes",
+		// does not disable branch switching, and clicking "Check again" returns to available.
+		const deadExit = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+		await new Promise((r) => deadExit.once('exit', r));
+		await fsp.mkdir(opStateDir, { recursive: true });
+		// Backdate the earlier check and write an interrupted op slightly after it, both in the past,
+		// so clicking "Check again" produces a real timestamp strictly newer than the interruption.
+		const earlierCheck = JSON.parse(await fsp.readFile(join(opStateDir, 'check.json'), 'utf8'));
+		earlierCheck.checked_at = new Date(Date.now() - 20_000).toISOString();
+		await fsp.writeFile(join(opStateDir, 'check.json'), JSON.stringify(earlierCheck));
+		await fsp.writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: '77777777-7777-4777-8777-777777777777',
+				revision: 2,
+				installation_id: desc.installation_id,
+				pid: deadExit.pid,
+				operation: 'update',
+				status: 'staging',
+				step: 'Downloading and building the checked candidate',
+				publication: { outcome: 'unchanged' },
+				poll_url: 'http://127.0.0.1:9/status?id=dead-old',
+				started_at: new Date(Date.now() - 10_000).toISOString()
+			})
+		);
+		await page.reload({ waitUntil: 'networkidle0' });
+		const interruptedText = await assertSingleNotice('failed');
+		assert.ok(interruptedText.includes('Update interrupted before changes'));
+		// Proven-unchanged interruption must not set repairPending to disable branch-switch controls.
+		await Promise.all([
+			page.waitForResponse((r) => r.url().includes('?/branches')),
+			page.click('#updates details.disclosure-quiet summary')
+		]);
+		await Promise.all([
+			page.waitForResponse((r) => r.url().includes('?/branchCompatibility')),
+			page.select('#branch_switch_ref', 'dev')
+		]);
+		await page.waitForFunction(() =>
+			document.querySelector('#updates')?.textContent?.includes('Moving clears this installation')
+		);
+		const downloadDisabledOnUnchangedInterrupt = await page.$eval(
+			'#updates form[action="?/backupForSwitch"] button[type="submit"]',
+			(b) => b.disabled
+		);
+		assert.equal(
+			downloadDisabledOnUnchangedInterrupt,
+			false,
+			'pre-publication unchanged interruption must not disable branch switch backup download'
+		);
+		await page.click('#updates details.disclosure-quiet summary');
+		await Promise.all([
+			page.waitForResponse((r) => r.url().includes('?/checkUpdates')),
+			page.locator('#updates button::-p-text(Check again)').click()
+		]);
+		await page.waitForFunction(
+			() =>
+				document
+					.querySelector('#updates [data-update-status-region]')
+					?.getAttribute('data-update-state') === 'available'
+		);
+		await assertSingleNotice('available');
+
+		// 3. Keyboard focus: open Update ConfirmDialog via keyboard, Escape returns focus to Update button.
+		await page.evaluate(() => {
+			const btn = [...document.querySelectorAll('#updates button')].find(
+				(b) => b.textContent?.trim() === 'Update Saturday'
+			);
+			btn?.focus();
+		});
+		await page.keyboard.press('Enter');
+		await page.waitForSelector('[role="dialog"]');
+		await page.keyboard.press('Escape');
+		await page.waitForSelector('[role="dialog"]', { hidden: true });
+		const focusedAfterEscape = await page.evaluate(
+			() => document.activeElement?.textContent?.trim() || ''
+		);
+		assert.equal(focusedAfterEscape, 'Update Saturday', 'Escape returns focus to Update trigger');
+
+		// 4. Lost POST response with an old dead poll_url on disk recovers via /settings/installation?view=1,
+		// resumes polling when an active operation is found, and follows it to restart_failed without repeating Start!
+		const savedOpId = '99999999-9999-4999-8999-999999999999';
+		const activeStartTime = new Date().toISOString();
+		await fsp.writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: savedOpId,
+				revision: 2,
+				installation_id: desc.installation_id,
+				pid: process.pid,
+				operation: 'update',
+				status: 'staging',
+				step: 'Building checked candidate',
+				publication: { outcome: 'unchanged' },
+				started_at: activeStartTime
+			})
+		);
+		await page.setRequestInterception(true);
+		let startPosts = 0;
+		let statusViewFetches = 0;
+		let polledInstallationCount = 0;
+		const onRequest = (req) => {
+			if (req.url().includes('?/startUpdate')) {
+				startPosts += 1;
+				req.abort('failed');
+				return;
+			}
+			if (req.url().includes('/settings/installation?view=1')) {
+				statusViewFetches += 1;
+			} else if (req.url().includes('/settings/installation')) {
+				polledInstallationCount += 1;
+			}
+			req.continue();
+		};
+		page.on('request', onRequest);
+		try {
+			await page.locator('#updates button::-p-text(Update Saturday)').click();
+			await page.waitForSelector('button[form="update-saturday"]', { visible: true });
+			await page.click('button[form="update-saturday"]');
+			await page.waitForFunction(
+				() =>
+					document
+						.querySelector('#updates [data-update-status-region]')
+						?.getAttribute('data-update-state') === 'updating'
+			);
+			await assertSingleNotice('updating');
+			// Transition operation.json to restart_failed while resumed poller is running!
+			await fsp.writeFile(
+				join(opStateDir, 'operation.json'),
+				JSON.stringify({
+					format: 'saturday.operation',
+					version: 1,
+					id: savedOpId,
+					revision: 5,
+					installation_id: desc.installation_id,
+					pid: process.pid,
+					operation: 'update',
+					status: 'restart_failed',
+					step: 'Port occupied on restart',
+					error: 'Port occupied on restart',
+					error_code: 'PORT_OCCUPIED',
+					publication: { outcome: 'committed', committed_at: new Date().toISOString() },
+					committed_target: {
+						kind: 'development',
+						version: pkg.version,
+						ref: 'dev',
+						commit: shaNewer,
+						id: `dev.${shaNewer.slice(0, 12)}`
+					},
+					original_endpoint: { port, allowLan: false, generation: 'gen-old' },
+					readiness: { verified: false, error: 'Port occupied on restart', attempts: 1 },
+					started_at: activeStartTime,
+					completed_at: new Date().toISOString()
+				})
+			);
+			await page.waitForFunction(
+				() =>
+					document
+						.querySelector('#updates [data-update-status-region]')
+						?.getAttribute('data-update-state') === 'restart_failed'
+			);
+		} finally {
+			page.off('request', onRequest);
+			await page.setRequestInterception(false);
+		}
+		assert.equal(startPosts, 1, 'lost POST response never repeats Start');
+		assert.ok(statusViewFetches >= 1, 'lost POST recovers by reading saved status view');
+		assert.ok(
+			polledInstallationCount >= 1,
+			'recovery of an active operation resumes polling automatically'
+		);
+		const rfText = await assertSingleNotice('restart_failed');
+		assert.ok(rfText.includes('Restart failed'));
+		assert.ok(rfText.includes(shaNewer.slice(0, 12)));
+		assert.ok(
+			await page.$('#updates button::-p-text(Retry start)'),
+			'restart_failed offers host-only Retry start'
+		);
+
+		// 4b. Rejected action from an error state (restart_failed) displays the error inside the single status region!
+		await Promise.all([
+			page.waitForResponse((r) => r.url().includes('?/retryUpdateStart')),
+			page.locator('#updates button::-p-text(Retry start)').click()
+		]);
+		await page.waitForFunction(() => {
+			const text =
+				document.querySelector('#updates [data-update-status-region]')?.textContent || '';
+			return text.includes('does not match') || text.includes('TARGET_MISMATCH');
+		});
+		const rejectedRetryText = await assertSingleNotice('restart_failed');
+		assert.ok(
+			rejectedRetryText.includes('does not match'),
+			'rejected Retry start shows action error inside the single status region even from an error state'
+		);
+
+		// 5. Refresh reads saved restart_failed result cleanly.
+		await page.reload({ waitUntil: 'networkidle0' });
+		await assertSingleNotice('restart_failed');
+
+		// 6. Narrow layout (390px) and 200% zoom have no horizontal overflow.
+		await page.setViewport({ width: 390, height: 844 });
+		await page.$eval('#updates', (e) => e.scrollIntoView());
+		assert.equal(
+			await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+			true,
+			'narrow 390px layout has no horizontal overflow'
+		);
+		await page.setViewport({ width: 640, height: 450, deviceScaleFactor: 2 });
+		await page.evaluate(() => {
+			document.documentElement.style.zoom = '2';
+		});
+		assert.equal(
+			await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1),
+			true,
+			'200% zoom layout stays within viewport width'
+		);
+		await page.evaluate(() => {
+			document.documentElement.style.zoom = '';
+		});
+
+		// 7. JavaScript off: native confirmation form for available update, native Retry start, and native Check status again.
+		const noJs = await browser.newPage();
+		noJs.setDefaultTimeout(12000);
+		await noJs.setJavaScriptEnabled(false);
+		await noJs.goto(`${server.base}/settings#updates`, { waitUntil: 'networkidle0' });
+		const noJsRestartHtml = await noJs.content();
+		assert.ok(noJsRestartHtml.includes('?/retryUpdateStart'));
+		assert.ok(noJsRestartHtml.includes('Retry start'));
+
+		// Remove operation.json so available check is active -> verify native <noscript> confirmation form.
+		await fsp.rm(join(opStateDir, 'operation.json'), { force: true });
+		await noJs.reload({ waitUntil: 'networkidle0' });
+		const noJsAvailHtml = await noJs.content();
+		assert.ok(noJsAvailHtml.includes('action="?/startUpdate"'));
+		assert.ok(noJsAvailHtml.includes('Newer dev build available'));
+		const jsOnlyHidden = await noJs.evaluate(() => {
+			const btn = document.querySelector('#updates .updates-js-only');
+			return btn ? getComputedStyle(btn).display === 'none' : true;
+		});
+		assert.equal(jsOnlyHidden, true, 'JS-only dialog trigger is hidden when JavaScript is off');
+		await noJs.close();
+
+		assert.deepEqual(pageErrors, []);
+	} finally {
+		await closeBrowserBounded(browser, 10000);
+		await server?.stop();
+		await fsp.rm(managed.root, { recursive: true, force: true });
+	}
+});

@@ -195,9 +195,13 @@ The first command reads actual OS registration. Enable/disable affects only this
 
 ## Updates
 
-Use **Settings → Updates and installation → Check for updates**, review the installed → target version and **See changes since your build**, then confirm **Update Saturday**. Checks and updates are manual. A check expires after 15 minutes; Settings then asks you to check again. A failed/stale check or local source change does not mean the app is up to date.
+Use **Settings → Updates → Check for updates**, review the installed and target versions and short commits (plus **See changes since your build**), then confirm **Update Saturday**. Checks and updates are manual. Settings renders one status region for the current update state: idle, checking, available, up to date, blocked, updating by step, restarting and verifying, ready, failed, restart failed, or recovery required. Active work and unresolved recovery take precedence over check results. A check expires after 15 minutes or is consumed once installed; Settings then asks you to check again. A failed, stale, or blocked check never reports the app as up to date. For equal versions on a tracked branch, Settings shows **Newer _branch_ build available** only when Git ancestry proves the branch head is ahead; unknown, diverged, installed-ahead, and held-release outcomes remain distinct.
 
-Quit your assistant app (or disconnect Saturday's MCP connection) before the update finishes building. Settings warns when an assistant is connected. After staging, Saturday waits up to two minutes for disconnection, then stops without changing code or data. With password login on, Settings shows progress until the UI stops, then reloads when Saturday is ready so you can sign in and see the result. If an update stops partway, Settings shows **Repair needed** with a **Repair now** button.
+Quit your assistant app (or disconnect Saturday's MCP connection) before the update finishes building. Settings warns when an assistant is connected. After staging, Saturday waits up to two minutes for disconnection, then stops without changing code or data. If saved LAN access differs from the running server, restart Saturday in **Settings → Server** before updating so network access does not change unexpectedly. Updates require candidates advertising `saturday.strict_port_api: 1` at both check and staging.
+
+During an update restart, Saturday holds its startup reservation across stop and restart and binds strictly to the original port and LAN mode without falling back to another port or terminating unrelated listeners. It verifies the expected installation, new server generation, LAN mode, endpoint, installed build ID and full commit (when known), and healthy storage over loopback `/health` before reporting completion, retrying a transient startup failure at most once after waiting for the owned web child, supervisor, and `controller.lock` to clear. Ordinary starts and restarts retain port fallback.
+
+Publication and startup verification are separate. If a failure occurs before publication moves any files and the original installation is proved intact, Saturday clears the unused journal and verifies restarting the unchanged build on its original endpoint. If publication is interrupted after files move or evidence is uncertain, the journal and backups are retained for host **Repair now** (waiting if live storage setup is still finishing). If publication commits and live setup succeeds, but the restarted server fails verification, Settings reports **Restart failed** with the installed build name and offers **Retry start** on the host, which validates the committed receipt and only starts and verifies the installed build. With password login on, Settings shows progress until the UI stops, preserves the last confirmed step with **Check status again** on connection loss, and reloads once the restarted Saturday is ready so you can sign in and see the saved result.
 
 Source-checkout shortcuts:
 
@@ -206,11 +210,12 @@ npm run update:check
 npm run update -- --confirm
 ```
 
-The update command performs a fresh check, prints the target, changes link and notes, then asks `Install …? [y/N]`. Without an interactive terminal, or with `--json`, it installs nothing and prints the exact `--check-id` command instead. Command-line updates and all repairs (including Settings → Repair installation) are refused immediately while an assistant is connected, before anything is downloaded or built; the command-line update also stops before its prompt in that case or when local source changes would block it. To pin the exact reviewed check, use the controller:
+The update command performs a fresh check, prints the target, changes link and notes, then asks `Install …? [y/N]`. Without an interactive terminal, or with `--json`, it installs nothing and prints the exact `--check-id` command instead. Command-line updates and all repairs (including Settings → Repair installation) are refused immediately while an assistant is connected, before anything is downloaded or built; the command-line update also stops before its prompt in that case or when local source changes would block it. To pin the exact reviewed check or retry a committed restart, use the controller:
 
 ```sh
 node scripts/install.mjs check --installation <descriptor> --json
 node scripts/install.mjs update --installation <descriptor> --check-id <reviewed-id> --confirm --json
+node scripts/install.mjs retry-start --installation <descriptor> --operation-id <operation-id> --json
 node scripts/install.mjs status --installation <descriptor> --json
 ```
 

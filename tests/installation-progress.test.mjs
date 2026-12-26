@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
 	pollInstallationProgress,
+	shouldAcceptProgressUpdate,
+	createProgressGuard,
 	restartingStep,
 	uninstallStoppedStep,
 	timeoutError
@@ -149,4 +151,156 @@ test('progress reports a timeout without repeating the operation', async () => {
 	});
 	assert.equal(reports.at(-1).error, timeoutError);
 	assert.deepEqual(navigations, []);
+});
+
+test('shouldAcceptProgressUpdate and createProgressGuard discard stale responses by operation ID, revision and request sequence', () => {
+	const op1Rev2 = active({
+		id: 'op-1',
+		revision: 2,
+		started_at: '2026-12-26T00:00:00.000Z',
+		step: 'Staging'
+	});
+	const op1Rev1 = active({
+		id: 'op-1',
+		revision: 1,
+		started_at: '2026-12-26T00:00:00.000Z',
+		step: 'Queued'
+	});
+	const op1Rev3Done = active({
+		id: 'op-1',
+		revision: 3,
+		status: 'complete',
+		started_at: '2026-12-26T00:00:00.000Z',
+		step: 'Ready'
+	});
+	const op2Rev1 = active({
+		id: 'op-2',
+		revision: 1,
+		started_at: '2026-12-26T00:05:00.000Z',
+		step: 'Second op'
+	});
+	const op0Rev5 = active({
+		id: 'op-0',
+		revision: 5,
+		started_at: '2026-12-25T23:55:00.000Z',
+		step: 'Earlier op'
+	});
+
+	assert.equal(
+		shouldAcceptProgressUpdate(op1Rev2, op1Rev1, { requestSeq: 3, lastAcceptedSeq: 2 }),
+		false
+	);
+	assert.equal(
+		shouldAcceptProgressUpdate(op1Rev2, op1Rev3Done, { requestSeq: 1, lastAcceptedSeq: 2 }),
+		false
+	);
+	assert.equal(
+		shouldAcceptProgressUpdate(op1Rev2, op1Rev3Done, { requestSeq: 3, lastAcceptedSeq: 2 }),
+		true
+	);
+	assert.equal(
+		shouldAcceptProgressUpdate(
+			op1Rev3Done,
+			active({ id: 'op-1', revision: 3, status: 'staging' }),
+			{ requestSeq: 4, lastAcceptedSeq: 3 }
+		),
+		false
+	);
+	assert.equal(
+		shouldAcceptProgressUpdate(op1Rev2, op0Rev5, { requestSeq: 4, lastAcceptedSeq: 2 }),
+		false
+	);
+	assert.equal(
+		shouldAcceptProgressUpdate(op1Rev2, op2Rev1, { requestSeq: 4, lastAcceptedSeq: 2 }),
+		true
+	);
+
+	const guard = createProgressGuard(op1Rev2);
+	const seqA = guard.begin();
+	const seqB = guard.begin();
+	assert.equal(guard.accept(op1Rev3Done, seqB), true);
+	assert.equal(guard.accept(op1Rev1, seqA), false, 'out-of-order older response discarded');
+	assert.equal(guard.current().revision, 3);
+});
+
+test('gateway polling discards lower revisions, keeps last confirmed step on connection loss, and stops on restart_failed without reloading', async () => {
+	const { reports, navigations } = await drive({
+		initial: active({
+			id: 'op-loss',
+			revision: 2,
+			step: 'Backing up workspace',
+			poll_url: 'http://127.0.0.1:9/status?id=op-loss'
+		}),
+		passwordLogin: false,
+		script: [
+			json(active({ id: 'op-loss', revision: 1, step: 'Stale earlier step' })),
+			new Error('socket reset 1'),
+			new Error('socket reset 2'),
+			json(
+				active({
+					id: 'op-loss',
+					revision: 4,
+					status: 'restart_failed',
+					step: 'Port 3000 occupied',
+					error: 'Port 3000 occupied',
+					url: null
+				})
+			)
+		]
+	});
+	assert.equal(
+		reports.some((r) => r.step === 'Stale earlier step'),
+		false,
+		'lower revision discarded'
+	);
+	const lostReport = reports.find((r) => r.connectionLost === true);
+	assert.ok(lostReport, 'connection loss flagged after consecutive failures');
+	assert.equal(lostReport.step, 'Backing up workspace', 'last confirmed step preserved');
+	assert.equal(lostReport.lastConfirmedStep, 'Backing up workspace');
+	assert.equal(reports.at(-1).status, 'restart_failed');
+	assert.deepEqual(navigations, [], 'restart_failed must not reload away');
+});
+
+test('password-login restart keeps restarting text clear of connectionLost, and timeout clears stale update_view', async () => {
+	// Password-login restart reports restartingStep with connectionLost: false and update_view: null.
+	const pwRestart = await drive({
+		initial: active({
+			id: 'op-pw',
+			step: 'Backing up workspace',
+			update_view: { state: 'updating', tone: 'info', title: 'Updating Saturday' }
+		}),
+		passwordLogin: true,
+		script: [
+			json({ status: 'ready', server_generation: 'old' }),
+			new Error('stopped'),
+			new Error('no health'),
+			json({ status: 'ready', server_generation: 'new' })
+		]
+	});
+	const restartReport = pwRestart.reports.at(-1);
+	assert.equal(restartReport.step, restartingStep);
+	assert.equal(restartReport.status, 'restarting');
+	assert.equal(restartReport.connectionLost, false);
+	assert.equal(restartReport.update_view, null);
+	assert.deepEqual(pwRestart.navigations, ['/settings#updates']);
+
+	// 30-minute timeout on passwordless install clears stale update_view so the timeout error is visible.
+	const staleView = {
+		state: 'updating',
+		tone: 'info',
+		title: 'Updating Saturday',
+		step: 'Building'
+	};
+	const timeoutRun = await drive({
+		initial: active({ id: 'op-to', step: 'Building', update_view: staleView }),
+		passwordLogin: false,
+		script: Array.from({ length: 40 }, () =>
+			json(active({ id: 'op-to', step: 'Building', update_view: staleView }))
+		)
+	});
+	const timeoutReport = timeoutRun.reports.at(-1);
+	assert.equal(timeoutReport.error, timeoutError);
+	assert.equal(timeoutReport.status, 'failed');
+	assert.equal(timeoutReport.update_view, null);
+	assert.equal(timeoutReport.connectionLost, false);
 });

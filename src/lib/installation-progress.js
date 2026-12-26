@@ -22,6 +22,77 @@ export const timeoutError =
 const isActive = (operation) =>
 	activeInstallationStates.includes(operation?.status) && !operation?.error;
 
+/**
+ * Discards stale or out-of-order status responses using operation ID, revision, and request sequence.
+ *
+ * @param {any} current
+ * @param {any} incoming
+ * @param {{ requestSeq?: number, lastAcceptedSeq?: number }} [meta]
+ */
+export function shouldAcceptProgressUpdate(
+	current,
+	incoming,
+	{ requestSeq = 0, lastAcceptedSeq = 0 } = {}
+) {
+	if (!incoming || typeof incoming !== 'object') return false;
+	if (requestSeq < lastAcceptedSeq) return false;
+	if (!current || typeof current !== 'object') return true;
+	const currentId = current.id ?? current.operation?.id ?? null;
+	const incomingId = incoming.id ?? incoming.operation?.id ?? null;
+	if (currentId && incomingId) {
+		if (incomingId === currentId) {
+			const currentRev = current.revision ?? current.operation?.revision;
+			const incomingRev = incoming.revision ?? incoming.operation?.revision;
+			if (Number.isSafeInteger(currentRev) && Number.isSafeInteger(incomingRev)) {
+				if (incomingRev < currentRev) return false;
+				if (incomingRev === currentRev && !isActive(current) && isActive(incoming)) return false;
+			} else if (!isActive(current) && isActive(incoming)) {
+				return false;
+			}
+			return true;
+		}
+		// Different operation IDs: reject if incoming started earlier than current.
+		const currentStarted = Date.parse(current.started_at ?? current.operation?.startedAt ?? '');
+		const incomingStarted = Date.parse(incoming.started_at ?? incoming.operation?.startedAt ?? '');
+		if (
+			Number.isFinite(currentStarted) &&
+			Number.isFinite(incomingStarted) &&
+			incomingStarted < currentStarted
+		)
+			return false;
+		return true;
+	}
+	return true;
+}
+
+/**
+ * Stateful monotonic guard for concurrent/interleaved status fetches.
+ */
+export function createProgressGuard(initial = null) {
+	let current = initial;
+	let nextSeq = 0;
+	let lastAcceptedSeq = 0;
+	return {
+		begin() {
+			return ++nextSeq;
+		},
+		accept(incoming, requestSeq) {
+			if (!shouldAcceptProgressUpdate(current, incoming, { requestSeq, lastAcceptedSeq }))
+				return false;
+			lastAcceptedSeq = requestSeq;
+			current = incoming;
+			return true;
+		},
+		current() {
+			return current;
+		},
+		reset(next = null) {
+			current = next;
+			lastAcceptedSeq = ++nextSeq;
+		}
+	};
+}
+
 /** Reads the running server's generation from loopback /health, or null when unavailable. */
 async function healthGeneration(request) {
 	try {
@@ -57,6 +128,7 @@ async function healthGeneration(request) {
  * @param {() => number} [options.now]
  * @param {number} [options.timeoutMs]
  * @param {number} [options.intervalMs]
+ * @param {number} [options.connectionLossThreshold]
  */
 export async function pollInstallationProgress({
 	initial,
@@ -68,20 +140,43 @@ export async function pollInstallationProgress({
 	wait = (ms) => new Promise((r) => setTimeout(r, ms)),
 	now = Date.now,
 	timeoutMs = 30 * 60 * 1000,
-	intervalMs = 750
+	intervalMs = 750,
+	connectionLossThreshold = 2
 }) {
+	const guard = createProgressGuard(initial);
 	let operation = initial,
-		uiStopped = false;
+		uiStopped = false,
+		lastConfirmedStep = initial?.step || '',
+		consecutiveFailures = 0;
 	const generation = passwordLogin ? await healthGeneration(request) : null;
 	const deadline = now() + timeoutMs;
+	const applyIncoming = (incoming, seq) => {
+		if (!guard.accept(incoming, seq)) return false;
+		operation = incoming;
+		if (operation.step) lastConfirmedStep = operation.step;
+		consecutiveFailures = 0;
+		return true;
+	};
 	while (!cancelled() && now() < deadline) {
-		if (!uiStopped) report(operation);
+		if (!uiStopped) {
+			report(
+				consecutiveFailures >= connectionLossThreshold
+					? {
+							...operation,
+							step: lastConfirmedStep || operation.step,
+							lastConfirmedStep,
+							connectionLost: true
+						}
+					: { ...operation, lastConfirmedStep, connectionLost: false }
+			);
+		}
 		if (!isActive(operation)) {
 			// A restarted server issues a new control session; reload from it after completion
-			// or after a failure that restarted the previous app.
+			// or after a failure that restarted the previous app. Never reload away from restart_failed.
 			if (
 				operation.url &&
 				operation.operation !== 'uninstall' &&
+				operation.status !== 'restart_failed' &&
 				(operation.status === 'complete' || operation.error)
 			)
 				navigate(`${operation.url}/settings#updates`);
@@ -90,11 +185,18 @@ export async function pollInstallationProgress({
 		await wait(intervalMs);
 		if (cancelled()) return;
 		if (!passwordLogin) {
+			const seq = guard.begin();
 			try {
 				const response = await request(operation.poll_url || '/settings/installation');
-				if (response.ok) operation = await response.json();
+				if (response.ok) {
+					const incoming = await response.json();
+					applyIncoming(incoming, seq);
+				} else {
+					consecutiveFailures += 1;
+				}
 			} catch {
-				/* The retained controller continues across UI shutdown. */
+				/* The retained controller continues across UI shutdown. Keep last confirmed step. */
+				consecutiveFailures += 1;
 			}
 			continue;
 		}
@@ -107,13 +209,15 @@ export async function pollInstallationProgress({
 			continue;
 		}
 		let response = null;
+		const seq = guard.begin();
 		try {
 			response = await request('/settings/installation');
 		} catch {
 			/* Network failure: confirm below whether the UI stopped. */
 		}
 		if (response?.ok) {
-			operation = await response.json();
+			const incoming = await response.json();
+			applyIncoming(incoming, seq);
 			continue;
 		}
 		if (response?.status === 401) {
@@ -124,13 +228,37 @@ export async function pollInstallationProgress({
 		if (response && response.status < 500) continue;
 		// Same server still answering: the failure was transient.
 		const current = await healthGeneration(request);
-		if (current && current === generation) continue;
+		if (current && current === generation) {
+			consecutiveFailures += 1;
+			continue;
+		}
 		uiStopped = true;
 		if (operation.operation === 'uninstall') {
-			report({ ...operation, step: uninstallStoppedStep });
+			report({
+				...operation,
+				update_view: null,
+				step: uninstallStoppedStep,
+				lastConfirmedStep,
+				connectionLost: false
+			});
 			return;
 		}
-		report({ ...operation, step: restartingStep });
+		report({
+			...operation,
+			update_view: null,
+			status: 'restarting',
+			step: restartingStep,
+			lastConfirmedStep,
+			connectionLost: false
+		});
 	}
-	if (!cancelled()) report({ ...operation, error: timeoutError });
+	if (!cancelled())
+		report({
+			...operation,
+			update_view: null,
+			status: 'failed',
+			error: timeoutError,
+			lastConfirmedStep,
+			connectionLost: false
+		});
 }

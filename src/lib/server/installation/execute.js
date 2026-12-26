@@ -26,6 +26,7 @@ import {
 	serverSummary,
 	controlServer,
 	startServer,
+	reserveStartLock,
 	claimInstallationMaintenance,
 	validServerSession,
 	serverPaths
@@ -34,19 +35,23 @@ import { inspectProcessLeases, formatLeaseDiagnostic } from '../process-leases.j
 import {
 	repository,
 	SHA_RE,
+	SHA256_RE,
 	branchError,
 	validateBranchRef,
 	PREVIOUS_BUILDS_RETAINED,
 	operationPaths,
 	readJson,
 	operationStatus,
+	buildSnapshot,
+	inspectLiveSetup,
+	markCheckConsumed,
 	github,
 	command,
 	codeFingerprint,
 	localCodeState,
 	hashFile
 } from './shared.js';
-import { prepareRuntime, selectTarget } from './update.js';
+import { prepareRuntime, selectTarget, readUpdateView } from './update.js';
 import { resolveBranchCommit } from './branch.js';
 import {
 	ownedRemovalTargets,
@@ -256,7 +261,45 @@ async function assertSourcePublicationSafe(config, candidate) {
 			throw new Error('Incoming/source tracked files overlap stored data. Publication stopped.');
 	}
 }
-async function publish(config, app, previous, target, journal, writeJournal) {
+async function proveInstallUnchanged(config, journal) {
+	try {
+		if (!journal || journal.phase !== 'prepared') return false;
+		if (
+			typeof journal.original_fingerprint !== 'string' ||
+			!SHA256_RE.test(journal.original_fingerprint) ||
+			!journal.original_descriptor ||
+			typeof journal.original_descriptor !== 'object'
+		)
+			return false;
+		if (!existsSync(config.code_root)) return false;
+		const codeStat = await fs.lstat(config.code_root);
+		if (!codeStat.isDirectory() || codeStat.isSymbolicLink()) return false;
+		if (journal.previous && existsSync(journal.previous)) return false;
+		if (!journal.candidate || !existsSync(journal.candidate)) return false;
+		const candidateStat = await fs.lstat(journal.candidate);
+		if (!candidateStat.isDirectory() || candidateStat.isSymbolicLink()) return false;
+		const liveDescriptor = readJson(config.descriptor_path);
+		if (!liveDescriptor || !isDeepStrictEqual(liveDescriptor, journal.original_descriptor))
+			return false;
+		if (config.mode === 'source') {
+			const head = await command('git', ['rev-parse', 'HEAD'], { cwd: config.code_root });
+			if (head !== journal.previous_head) return false;
+		}
+		const liveFingerprint = await codeFingerprint(config.code_root);
+		return liveFingerprint === journal.original_fingerprint;
+	} catch {
+		return false;
+	}
+}
+async function publish(
+	config,
+	app,
+	previous,
+	target,
+	journal,
+	writeJournal,
+	{ renameFn = fs.rename } = {}
+) {
 	const buildDirty = target.local_source ? (target.dirty ?? null) : target.commit ? false : null;
 	const clearsData = Boolean(config.data_deleted || journal.reset_data);
 	const next = {
@@ -282,6 +325,10 @@ async function publish(config, app, previous, target, journal, writeJournal) {
 			? { initialized: { database: false, files: false, extensions: false, access: false } }
 			: {})
 	};
+	journal.original_descriptor = readJson(config.descriptor_path);
+	journal.original_fingerprint = existsSync(config.code_root)
+		? await codeFingerprint(config.code_root)
+		: null;
 	if (config.mode === 'managed') {
 		if (
 			config.code_root !== join(dirname(config.descriptor_path), 'app') ||
@@ -294,14 +341,14 @@ async function publish(config, app, previous, target, journal, writeJournal) {
 		journal.phase = 'prepared';
 		await writeJournal();
 		if (existsSync(config.code_root)) {
-			await fs.rename(config.code_root, previous);
+			await renameFn(config.code_root, previous);
 			// Retention orders previous builds by when they were replaced.
 			const now = new Date();
 			await fs.utimes(previous, now, now);
 		}
 		journal.phase = 'old_saved';
 		await writeJournal();
-		await fs.rename(app, config.code_root);
+		await renameFn(app, config.code_root);
 	} else {
 		await assertSourcePublicationSafe(config, app);
 		journal.previous = previous;
@@ -321,8 +368,8 @@ async function publish(config, app, previous, target, journal, writeJournal) {
 		await fs.mkdir(previous, { recursive: true });
 		for (const name of ['build', 'node_modules']) {
 			if (existsSync(join(config.code_root, name)))
-				await fs.rename(join(config.code_root, name), join(previous, name));
-			await fs.rename(join(app, name), join(config.code_root, name));
+				await renameFn(join(config.code_root, name), join(previous, name));
+			await renameFn(join(app, name), join(config.code_root, name));
 		}
 	}
 	journal.phase = 'published';
@@ -375,7 +422,13 @@ async function completePublicationReset(journal, writeJournal, hooks = {}) {
 	journal.reset_phase = 'complete';
 	await writeJournal();
 }
-async function finishPublication(journal, run, writeJournal, retryPdf = false) {
+async function finishPublication(
+	journal,
+	run,
+	writeJournal,
+	retryPdf = false,
+	liveSetupHooks = {}
+) {
 	if (journal.reset_data && journal.reset_phase !== 'complete')
 		throw new Error('Update recovery reset state is invalid. Preserve recovery for manual review.');
 	const config = journal.next;
@@ -386,16 +439,48 @@ async function finishPublication(journal, run, writeJournal, retryPdf = false) {
 	});
 	journal.phase = 'migrating';
 	await writeJournal();
-	await run(
-		config.node_path,
-		[
-			join(config.code_root, 'scripts/setup.mjs'),
-			'--skip-dependencies',
-			'--skip-build',
-			...(retryPdf ? [] : ['--skip-pdf'])
-		],
-		{ cwd: config.code_root, env: process.env }
-	);
+	const liveSetupPath = config?.descriptor_path ? operationPaths(config).live_setup : null;
+	try {
+		await run(
+			config.node_path,
+			[
+				join(config.code_root, 'scripts/setup.mjs'),
+				'--skip-dependencies',
+				'--skip-build',
+				...(retryPdf ? [] : ['--skip-pdf'])
+			],
+			{
+				cwd: config.code_root,
+				env: {
+					...process.env,
+					...(liveSetupPath
+						? {
+								SATURDAY_LIVE_SETUP_IDENTITY_PATH: liveSetupPath,
+								SATURDAY_LIVE_SETUP_OPERATION_ID: journal.operation_id || ''
+							}
+						: {})
+				}
+			},
+			{
+				onSpawn: async (pid) => {
+					journal.live_setup = {
+						pid,
+						started_at: new Date().toISOString(),
+						operation_id: journal.operation_id
+					};
+					await writeJournal();
+					if (liveSetupHooks.onSpawn) await liveSetupHooks.onSpawn(journal.live_setup);
+				}
+			}
+		);
+	} finally {
+		if (liveSetupPath) await fs.rm(liveSetupPath, { force: true }).catch(() => {});
+		if (journal.live_setup) {
+			journal.live_setup = null;
+			await writeJournal();
+			if (liveSetupHooks.onExit) await liveSetupHooks.onExit();
+		}
+	}
 	const result = JSON.parse(await fs.readFile(config.descriptor_path, 'utf8'));
 	result.release = config.release;
 	result.distribution = config.distribution;
@@ -427,7 +512,10 @@ export async function executeOperation(
 		onAfterPublish,
 		onRemoveRoot,
 		onJournalWrite,
-		getLoginStartupStatus = loginStartupStatus
+		getLoginStartupStatus = loginStartupStatus,
+		startServerFn = startServer,
+		reserveStartLockFn = reserveStartLock,
+		renameFn = fs.rename
 	} = {}
 ) {
 	const paths = operationPaths();
@@ -439,13 +527,19 @@ export async function executeOperation(
 	}
 	let config = state.config,
 		admission,
+		startLock = null,
 		wasRunning = false,
 		published = false,
+		target = state.selected?.target ?? null,
 		journal = readJson(paths.journal),
 		buffer = '';
+	const saveState = async () => {
+		state.revision = (Number.isSafeInteger(state.revision) ? state.revision : 1) + 1;
+		await atomicJson(paths.status, state);
+	};
 	const update = async (status, step, extra = {}) => {
 		Object.assign(state, { status, step, ...extra });
-		await atomicJson(paths.status, state);
+		await saveState();
 	};
 	// Writes run one at a time, in order, so the log is never truncated by an older snapshot.
 	let logWrite = Promise.resolve();
@@ -457,23 +551,66 @@ export async function executeOperation(
 			.catch(() => {});
 	};
 	// Child setup logs are bounded and retained outside replaceable code.
-	const spawnAndLog = async (cmd, args, options = {}) => {
+	const spawnAndLog = async (cmd, args, options = {}, hooks = {}) => {
 		const child = spawn(cmd, args, {
 			...options,
 			windowsHide: true,
 			stdio: ['ignore', 'pipe', 'pipe']
 		});
 		for (const stream of [child.stdout, child.stderr]) stream.on('data', record);
-		await new Promise((res, rej) => {
+		const closed = new Promise((res, rej) => {
 			child.once('error', rej);
-			child.once('close', (code) =>
-				code === 0 ? res() : rej(new Error(`Command failed (${code}). See ${state.log}.`))
+			child.once('close', (code, signal) =>
+				code === 0 ? res() : rej(new Error(`Command failed (${code ?? signal}). See ${state.log}.`))
 			);
 		});
+		closed.catch(() => {});
+		await new Promise((res, rej) => {
+			child.once('spawn', () => res());
+			child.once('error', rej);
+		});
+		if (hooks?.onSpawn && child.pid) {
+			try {
+				await hooks.onSpawn(child.pid);
+			} catch (err) {
+				if (child.exitCode === null && child.signalCode === null) {
+					try {
+						child.kill('SIGTERM');
+					} catch {
+						// Child may have already exited.
+					}
+					const killer = setTimeout(() => {
+						if (child.exitCode === null && child.signalCode === null) {
+							try {
+								child.kill('SIGKILL');
+							} catch {
+								// Best-effort forced termination.
+							}
+						}
+					}, 5000);
+					killer.unref?.();
+					await closed.catch(() => {});
+					clearTimeout(killer);
+				}
+				throw err;
+			}
+		}
+		await closed;
 	};
-	const loggingRun = async (cmd, args, options = {}) => {
-		if (onRun) return onRun(cmd, args, options, spawnAndLog);
-		return spawnAndLog(cmd, args, options);
+	const loggingRun = async (cmd, args, options = {}, hooks = {}) => {
+		if (onRun)
+			return onRun(cmd, args, options, (c, a, o, h = hooks) => spawnAndLog(c, a, o, h), hooks);
+		return spawnAndLog(cmd, args, options, hooks);
+	};
+	const liveSetupHooks = {
+		onSpawn: async (liveSetup) => {
+			state.live_setup = liveSetup;
+			await saveState();
+		},
+		onExit: async () => {
+			state.live_setup = null;
+			await saveState();
+		}
 	};
 	const writeJournal = async () => {
 		await atomicJson(paths.journal, journal);
@@ -507,21 +644,39 @@ export async function executeOperation(
 				'access-control-allow-credentials': 'true',
 				vary: 'Origin'
 			});
-			response.end(JSON.stringify(operationStatus()));
+			const op = operationStatus();
+			let view = null;
+			try {
+				view = readUpdateView(getInstallation());
+			} catch {
+				// Return operation status even if view cannot be derived during transition.
+			}
+			response.end(JSON.stringify(op ? { ...op, update_view: view } : null));
 		});
 		await new Promise((res, rej) => {
 			gateway.once('error', rej);
 			gateway.listen(0, '127.0.0.1', res);
 		});
 		state.poll_url = `http://127.0.0.1:${gateway.address().port}/status?id=${id}`;
-		await atomicJson(paths.status, state);
+		await saveState();
 	}
 	try {
 		validateInstallation(config);
 		Object.assign(process.env, installationEnvironment(config));
 		if (state.operation === 'repair' && journal) {
+			const liveSetup = await inspectLiveSetup(config, state, journal);
+			if (liveSetup.active)
+				throw branchError(
+					'LIVE_SETUP_ACTIVE',
+					liveSetup.pid
+						? `Live storage setup (PID ${liveSetup.pid}) is still running. Wait for it to finish before running Repair.`
+						: 'Live storage setup is still running. Wait for it to finish before running Repair.'
+				);
 			await update('staging', 'Repairing interrupted publication');
 			wasRunning = journal.was_running;
+			if (journal.original_endpoint && !state.original_endpoint)
+				state.original_endpoint = journal.original_endpoint;
+			startLock = await reserveStartLockFn();
 			await stopOwnedServer();
 			await assertClientsStopped(config);
 			admission = await claimInstallationMaintenance({ persistent: true, recover: true });
@@ -621,7 +776,13 @@ export async function executeOperation(
 					'Interrupted source publication needs reviewed Git/artifact recovery using the retained previous HEAD and build. Data is retained.'
 				);
 			await completePublicationReset(journal, writeJournal, { onRemoveRoot });
-			config = await finishPublication(journal, loggingRun, writeJournal, state.retry_pdf);
+			config = await finishPublication(
+				journal,
+				loggingRun,
+				writeJournal,
+				state.retry_pdf,
+				liveSetupHooks
+			);
 			published = true;
 		} else if (state.operation === 'uninstall') {
 			const targets = ownedRemovalTargets(config, state.delete_data);
@@ -694,7 +855,7 @@ export async function executeOperation(
 			const isBranchSwitch = state.operation === 'update' && state.reset_data === true;
 			const clearsData = Boolean(isBranchSwitch || config.data_deleted);
 			const selected = state.selected;
-			let target = selected?.target;
+			target = selected?.target;
 			if (isBranchSwitch) {
 				validateResetOwnership(config);
 				try {
@@ -795,6 +956,11 @@ export async function executeOperation(
 					throw new Error(
 						'This candidate does not support password login. Keep the current build or explicitly disable password login before changing to an older build.'
 					);
+				if (state.operation === 'update' && pkg.saturday.strict_port_api !== 1)
+					throw branchError(
+						'CANDIDATE_METADATA',
+						'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
+					);
 			}
 			if (
 				pkg.name !== 'saturday' ||
@@ -831,6 +997,24 @@ export async function executeOperation(
 			)
 				throw new Error('Source changed while staging; publication stopped.');
 			await update('waiting_for_disconnect', 'Stopping UI; waiting for assistant disconnect');
+			startLock = await reserveStartLockFn();
+			const liveServer = serverSummary();
+			if (liveServer.managed) {
+				if (state.operation === 'update' && !isBranchSwitch) {
+					const savedAllowLan = Boolean(readAccessSettings().allow_lan);
+					if (savedAllowLan !== Boolean(liveServer.allow_lan))
+						throw branchError(
+							'LAN_RESTART_REQUIRED',
+							'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
+						);
+				}
+				state.original_endpoint = {
+					port: liveServer.port,
+					allowLan: Boolean(liveServer.allow_lan),
+					generation: liveServer.generation
+				};
+				await saveState();
+			}
 			wasRunning = await stopOwnedServer();
 			await waitForClientsStopped(config, state.wait_for_disconnect);
 			admission = await claimInstallationMaintenance({ persistent: true });
@@ -841,7 +1025,7 @@ export async function executeOperation(
 			state.recovery = clearsData
 				? null
 				: await dataRecovery(config, existsSync(config.code_root) ? config.code_root : app);
-			await atomicJson(paths.status, state);
+			await saveState();
 			// Validate migrations/manifest upgrades on post-quiescence copies before touching live storage.
 			if (!clearsData) {
 				await copyDatabase(config.database, join(workspace, 'data', 'saturday.db'));
@@ -878,6 +1062,7 @@ export async function executeOperation(
 				installation_id: config.installation_id,
 				operation_id: id,
 				was_running: wasRunning,
+				original_endpoint: state.original_endpoint ?? null,
 				runtime,
 				login,
 				source_repair: state.operation === 'repair' && config.mode === 'source',
@@ -895,14 +1080,35 @@ export async function executeOperation(
 			};
 			if (onBeforePublish) await onBeforePublish(journal, config);
 			const previous = join(paths.root, `previous-${id}`);
-			config = await publish(config, app, previous, target, journal, writeJournal);
+			config = await publish(config, app, previous, target, journal, writeJournal, { renameFn });
 			published = true;
 			if (onAfterPublish) await onAfterPublish(journal, config);
 			await completePublicationReset(journal, writeJournal, { onRemoveRoot });
 			await update('migrating', 'Preparing compatible live storage');
-			config = await finishPublication(journal, loggingRun, writeJournal, state.retry_pdf);
+			config = await finishPublication(
+				journal,
+				loggingRun,
+				writeJournal,
+				state.retry_pdf,
+				liveSetupHooks
+			);
 		}
+		// Persist the committed target before cleaning up the publication journal.
+		const committedTarget = buildSnapshot(config, {
+			kind: target?.kind ?? config.distribution,
+			ref: target?.ref ?? config.tracking_ref ?? null
+		});
+		state.publication = {
+			outcome: 'committed',
+			committed_at: new Date().toISOString(),
+			target: committedTarget
+		};
+		state.committed_target = committedTarget;
+		state.target_build = { ...(state.target_build || {}), ...committedTarget };
+		state.consumed_check_id = state.check_id ?? null;
 		state.configuration_changed = journal?.config?.node_path !== config.node_path;
+		await saveState();
+		await markCheckConsumed(paths, state.check_id, state.id);
 		if (admission) {
 			await admission();
 			admission = null;
@@ -919,8 +1125,75 @@ export async function executeOperation(
 		}
 		if (wasRunning) {
 			await update('restarting', 'Restarting and verifying the installed build');
-			const result = await startServer();
-			state.url = result.url;
+			try {
+				const isResetData = Boolean(state.reset_data || journal?.reset_data);
+				const useStrictEndpoint = Boolean(
+					state.original_endpoint && !isResetData && state.operation === 'update'
+				);
+				const restartOptions = useStrictEndpoint
+					? {
+							requiredEndpoint: state.original_endpoint,
+							expectedBuild: committedTarget,
+							strictPort: true,
+							heldStartLock: startLock,
+							retryOnce: true
+						}
+					: {
+							...(startLock ? { heldStartLock: startLock } : {}),
+							...(state.original_endpoint &&
+							!isResetData &&
+							Boolean(readAccessSettings().allow_lan) ===
+								Boolean(state.original_endpoint.allowLan ?? state.original_endpoint.allow_lan)
+								? {
+										requiredEndpoint: state.original_endpoint,
+										expectedBuild: committedTarget,
+										strictPort: true,
+										retryOnce: true
+									}
+								: {})
+						};
+				const result = await startServerFn(restartOptions);
+				state.url = result.url;
+				state.readiness = {
+					verified: true,
+					url: result.url,
+					port: result.port ?? state.original_endpoint?.port ?? null,
+					allowLan: Boolean(result.allow_lan ?? state.original_endpoint?.allowLan ?? false),
+					generation: result.generation ?? null,
+					build_id: result.build?.id ?? committedTarget.id ?? null,
+					commit: result.build?.commit ?? committedTarget.commit ?? null,
+					checked_at: new Date().toISOString(),
+					attempts: result.attempts ?? 1
+				};
+				await saveState();
+			} catch (restartError) {
+				record(`Restart failed after commit: ${restartError.message}\n`);
+				const errorCode =
+					typeof restartError.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(restartError.code)
+						? restartError.code
+						: 'RESTART_FAILED';
+				state.url = null;
+				state.readiness = {
+					verified: false,
+					error: restartError.message,
+					error_code: errorCode,
+					checked_at: new Date().toISOString(),
+					attempts: restartError.attempts ?? 1
+				};
+				await update('restart_failed', restartError.message, {
+					error: restartError.message,
+					error_code: errorCode,
+					completed_at: new Date().toISOString()
+				});
+				return;
+			}
+		} else {
+			state.readiness = {
+				verified: true,
+				not_running: true,
+				checked_at: new Date().toISOString()
+			};
+			await saveState();
 		}
 		await update(
 			'complete',
@@ -929,7 +1202,40 @@ export async function executeOperation(
 		);
 	} catch (e) {
 		record(`${e.message}\n`);
+		const alreadyCommitted = state.publication?.outcome === 'committed';
+		if (!alreadyCommitted && existsSync(paths.journal) && journal?.phase === 'prepared') {
+			const unchanged = await proveInstallUnchanged(config, journal);
+			if (unchanged) {
+				await fs.rm(paths.journal, { force: true });
+				state.publication = { outcome: 'unchanged', verified_unchanged: true };
+			}
+		}
 		const recoveryRequired = existsSync(paths.journal);
+		if (alreadyCommitted) {
+			if (!recoveryRequired) {
+				const errorCode =
+					typeof e.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(e.code)
+						? e.code
+						: 'RESTART_FAILED';
+				state.url = null;
+				state.readiness = state.readiness ?? {
+					verified: false,
+					error: e.message,
+					error_code: errorCode,
+					checked_at: new Date().toISOString()
+				};
+				await update('restart_failed', e.message, {
+					error: e.message,
+					error_code: errorCode,
+					completed_at: new Date().toISOString()
+				});
+				return;
+			}
+		} else if (recoveryRequired) {
+			state.publication = { outcome: 'interrupted', phase: journal?.phase ?? 'unknown' };
+		} else if (state.operation === 'update' && !state.publication?.verified_unchanged) {
+			state.publication = { outcome: 'unchanged' };
+		}
 		let restartWarning;
 		// Before publication, the existing compatible app can resume. Afterwards, keep maintenance persistent for explicit repair.
 		if (recoveryRequired && journal?.reset_data && journal.maintenance) {
@@ -953,13 +1259,46 @@ export async function executeOperation(
 				admission = null;
 			}
 			delete process.env.SATURDAY_MAINTENANCE_TOKEN;
-			// Restart before reporting failure, so a client that sees `failed` can reload the UI
-			// (and receive the restarted server's control session) from `url`.
+			// Restart and verify the unchanged build on the original endpoint using the held reservation.
 			if (wasRunning)
 				try {
-					state.url = (await startServer()).url;
+					const previousBuild = state.previous_build ?? buildSnapshot(config);
+					const restartOpts = state.original_endpoint
+						? {
+								requiredEndpoint: state.original_endpoint,
+								expectedBuild: previousBuild,
+								strictPort: true,
+								heldStartLock: startLock,
+								retryOnce: true
+							}
+						: startLock
+							? { heldStartLock: startLock }
+							: {};
+					const restarted = await startServerFn(restartOpts);
+					state.url = restarted.url;
+					state.readiness = {
+						verified: true,
+						restored_previous: true,
+						url: restarted.url,
+						port: restarted.port ?? state.original_endpoint?.port ?? null,
+						allowLan: Boolean(restarted.allow_lan ?? state.original_endpoint?.allowLan ?? false),
+						generation: restarted.generation ?? null,
+						build_id: restarted.build?.id ?? previousBuild?.id ?? null,
+						commit: restarted.build?.commit ?? previousBuild?.commit ?? null,
+						checked_at: new Date().toISOString(),
+						attempts: restarted.attempts ?? 1
+					};
 				} catch (restart) {
-					restartWarning = `Saturday could not restart: ${restart.message}. Use the Saturday shortcut to reopen it.`;
+					state.url = null;
+					state.readiness = {
+						verified: false,
+						restored_previous: false,
+						error: restart.message,
+						error_code: restart.code || 'RESTART_FAILED',
+						checked_at: new Date().toISOString(),
+						attempts: restart.attempts ?? 1
+					};
+					restartWarning = `Saturday could not verify restarting the previous build on its original address: ${restart.message}. Use the Saturday shortcut to reopen it.`;
 				}
 		}
 		// Terminal states only: an error must never look like active work.
@@ -976,6 +1315,13 @@ export async function executeOperation(
 		if (admission && state.status === 'complete') {
 			await admission();
 			delete process.env.SATURDAY_MAINTENANCE_TOKEN;
+		}
+		if (startLock) {
+			try {
+				await startLock.release();
+			} catch {
+				// Best-effort release in finally.
+			}
 		}
 		await release();
 		if (gateway) {

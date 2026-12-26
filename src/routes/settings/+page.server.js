@@ -38,7 +38,14 @@ export async function load(event) {
 	const mcpPath = join(getProjectRoot(), 'build', 'mcp', 'index.js');
 	const config = assistantConfiguration(installation);
 	const backups = await loadBackupHistory(url, files.fileSummary);
-	const installationState = await loadInstallationState(installation, server);
+	const accessState = loadAccess(event);
+	const authorizedLoopback = Boolean(
+		accessState.access?.local && accessState.access?.authenticated && server.controlsAvailable
+	);
+	const installationState = await loadInstallationState(installation, server, {
+		authorizedLoopback,
+		network: accessState.network
+	});
 	let workflowStages = [],
 		workflowError = null;
 	let navigationSettings = null;
@@ -59,7 +66,6 @@ export async function load(event) {
 				job: await listTags({ collection: 'job' }),
 				person: await listTags({ collection: 'person' })
 			};
-	const accessState = loadAccess(event);
 	return {
 		navigationSettings,
 		tagCollections,
@@ -67,9 +73,18 @@ export async function load(event) {
 		workflowStages,
 		workflowError,
 		network: accessState.network,
-		installationOperation: installationState.installationOperation,
-		updateCheck: installationState.updateCheck,
-		updateCheckExpired: installationState.updateCheckExpired,
+		...(authorizedLoopback
+			? {
+					installationOperation: installationState.installationOperation,
+					updateCheck: installationState.updateCheck,
+					updateCheckExpired: installationState.updateCheckExpired,
+					...(installationState.updateView ? { updateView: installationState.updateView } : {})
+				}
+			: {
+					installationOperation: null,
+					updateCheck: null,
+					updateCheckExpired: false
+				}),
 		branchSwitch: installationState.branchSwitch,
 		assistantConnected: installationState.assistantConnected,
 		assistantNotice: installationState.assistantNotice,

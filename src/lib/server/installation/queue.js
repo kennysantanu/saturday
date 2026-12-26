@@ -11,6 +11,8 @@ import {
 	acquireDirectoryLock
 } from '../installation.js';
 import { inspectProcessLeases, formatLeaseDiagnostic } from '../process-leases.js';
+import { readAccessSettings } from '../access-settings.js';
+import { serverSummary, startServer } from '../server-lifecycle.js';
 import {
 	SHA_RE,
 	branchError,
@@ -19,9 +21,15 @@ import {
 	currentTrackedRef,
 	CHECK_TTL_MS,
 	activeStates,
+	alive,
 	operationPaths,
 	operationStatus,
 	installedCheck,
+	buildSnapshot,
+	targetSnapshot,
+	inspectLiveSetup,
+	markCheckConsumed,
+	readJson,
 	github,
 	readLiveStorageFormats,
 	computeCompatibility,
@@ -32,12 +40,45 @@ import {
 import { resolveBranchCommit } from './branch.js';
 import { ownedRemovalTargets, assertSafeRemoval, validateResetOwnership } from './removal.js';
 import { pruneOperationArtifacts } from './execute.js';
+function captureOriginalEndpoint() {
+	try {
+		const server = serverSummary();
+		if (!server.managed) return null;
+		return {
+			port: server.port,
+			allowLan: Boolean(server.allow_lan),
+			generation: server.generation
+		};
+	} catch {
+		return null;
+	}
+}
+function matchesExactOrdinaryUpdate(running, checkId, check) {
+	if (
+		!running ||
+		!activeStates.includes(running.status) ||
+		running.error ||
+		running.operation !== 'update' ||
+		running.reset_data === true
+	)
+		return false;
+	if (typeof checkId !== 'string' || !checkId || running.check_id !== checkId) return false;
+	if (check && check.id === checkId && running.target_build) {
+		if ((running.target_build.commit ?? null) !== (check.target?.commit ?? null)) return false;
+		if ((running.target_build.release ?? null) !== (check.target?.release ?? null)) return false;
+	}
+	return true;
+}
 async function enqueueWorkerOperation(
 	config,
 	paths,
 	{
 		operation,
 		selected,
+		check_id = null,
+		original_endpoint = null,
+		previous_build = null,
+		target_build = null,
 		delete_data = false,
 		reset_data = false,
 		branch_switch = null,
@@ -91,11 +132,19 @@ async function enqueueWorkerOperation(
 		format: 'saturday.operation',
 		version: 1,
 		id,
+		revision: 1,
 		installation_id: config.installation_id,
 		operation,
 		status: 'queued',
 		step: 'Preparing operation',
 		started_at: new Date().toISOString(),
+		check_id: check_id ?? selected?.id ?? null,
+		previous_build: previous_build ?? buildSnapshot(config),
+		target_build: target_build ?? (selected?.target ? targetSnapshot(selected.target) : null),
+		original_endpoint: original_endpoint ?? captureOriginalEndpoint(),
+		publication: operation === 'update' ? { outcome: 'unchanged' } : null,
+		readiness: null,
+		live_setup: null,
 		config,
 		selected,
 		delete_data,
@@ -110,6 +159,7 @@ async function enqueueWorkerOperation(
 	if (spawnWorker) {
 		const pid = await spawnWorker({ node, worker, id, config, state });
 		state.pid = pid ?? process.pid;
+		state.revision += 1;
 		await atomicJson(paths.status, state);
 		return operationStatus(config);
 	}
@@ -137,8 +187,140 @@ async function enqueueWorkerOperation(
 	});
 	child.unref();
 	state.pid = child.pid;
+	state.revision += 1;
 	await atomicJson(paths.status, state);
 	return operationStatus(config);
+}
+export async function queueCheckedUpdate(
+	{ checkId, confirm = false, waitForDisconnect = false, retryPdf = false } = {},
+	{ expectedServerGeneration, spawnWorker, config: explicitConfig } = {}
+) {
+	if (confirm !== true)
+		throw branchError('CONFIRM_REQUIRED', 'Confirm the installation operation.');
+	const config = explicitConfig || getInstallation(),
+		paths = operationPaths(config);
+	await fs.mkdir(paths.root, { recursive: true, mode: 0o700 });
+	// Pre-lock fast path: match repeat confirmations only to the exact running ordinary update.
+	const running = operationStatus(config);
+	if (running && activeStates.includes(running.status) && !running.error) {
+		if (matchesExactOrdinaryUpdate(running, checkId, installedCheck(config))) return running;
+		throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
+	}
+	const release = await acquireDirectoryLock(paths.lock, { attempts: 20 });
+	if (!release)
+		throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
+	try {
+		const previous = operationStatus(config);
+		const check = installedCheck(config);
+		if (previous && activeStates.includes(previous.status) && !previous.error) {
+			if (matchesExactOrdinaryUpdate(previous, checkId, check)) return previous;
+			throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
+		}
+		if (existsSync(paths.journal))
+			throw branchError(
+				'RECOVERY_REQUIRED',
+				'Repair the interrupted publication before another operation.'
+			);
+		if (check?.purpose && check.purpose !== 'update')
+			throw branchError('CHECK_PURPOSE', 'Review a normal update check before updating.');
+		if (!check?.id || typeof checkId !== 'string' || check.id !== checkId)
+			throw branchError(
+				'CHECK_SUPERSEDED',
+				'The update check is stale or superseded. Check again.'
+			);
+		if (
+			check.consumed_at ||
+			(previous?.status === 'complete' &&
+				(previous.consumed_check_id === check.id || previous.check_id === check.id))
+		)
+			throw branchError(
+				'CHECK_CONSUMED',
+				'This update check has already been installed. Check again.'
+			);
+		if (
+			check.error ||
+			check.installation_id !== config.installation_id ||
+			!Number.isFinite(Date.parse(check.checked_at)) ||
+			Date.now() - Date.parse(check.checked_at) > CHECK_TTL_MS
+		)
+			throw branchError('CHECK_STALE', 'The update check is stale. Check again.');
+		if (check.target?.available !== true)
+			throw branchError('NO_UPDATE', 'No checked update is available.');
+		if (check.local?.dirty)
+			throw branchError(
+				'LOCAL_DIRTY',
+				'Local source changes must be preserved/reviewed before updating.'
+			);
+		const currentLocal = await localCodeState(config);
+		if (
+			currentLocal.dirty ||
+			(check.local?.fingerprint && currentLocal.fingerprint !== check.local.fingerprint)
+		)
+			throw branchError('CHECK_STALE', 'Installed source changed after the check. Check again.');
+		if (check.target?.requirements?.strict_port_api !== 1)
+			throw branchError(
+				'CANDIDATE_METADATA',
+				'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
+			);
+		const server = serverSummary();
+		if (
+			expectedServerGeneration !== undefined &&
+			expectedServerGeneration !== null &&
+			(!server.managed || server.generation !== expectedServerGeneration)
+		)
+			throw branchError(
+				'SERVER_GENERATION_MISMATCH',
+				'Saturday restarted since this page loaded. Refresh Settings and try again.'
+			);
+		if (server.managed) {
+			const savedAccess = readAccessSettings();
+			if (Boolean(savedAccess.allow_lan) !== Boolean(server.allow_lan))
+				throw branchError(
+					'LAN_RESTART_REQUIRED',
+					'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
+				);
+		}
+		if (!waitForDisconnect) {
+			const blocking = await blockingClientLeases(config);
+			if (blocking.length) {
+				const hasGenuine = blocking.some((entry) => entry.status === 'genuine');
+				const extra = blocking
+					.filter((entry) => entry.status === 'legacy' || entry.status === 'unknown')
+					.map(formatLeaseDiagnostic)
+					.join(' ');
+				const lead = hasGenuine
+					? 'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday, then update.'
+					: 'Could not verify whether an assistant is connected to Saturday. Resolve the process lease below before trying to update.';
+				throw Object.assign(new Error(`${lead}${extra ? ` ${extra}` : ''}`), {
+					code: 'MCP_CONNECTED'
+				});
+			}
+		}
+		const original_endpoint = server.managed
+			? {
+					port: server.port,
+					allowLan: Boolean(server.allow_lan),
+					generation: server.generation
+				}
+			: null;
+		return await enqueueWorkerOperation(
+			config,
+			paths,
+			{
+				operation: 'update',
+				selected: check,
+				check_id: check.id,
+				original_endpoint,
+				previous_build: buildSnapshot(config),
+				target_build: targetSnapshot(check.target),
+				retry_pdf: retryPdf,
+				wait_for_disconnect: waitForDisconnect
+			},
+			{ spawnWorker }
+		);
+	} finally {
+		await release();
+	}
 }
 export async function queueOperation(
 	operation,
@@ -148,7 +330,9 @@ export async function queueOperation(
 		delete_data = false,
 		source,
 		retry_pdf = false,
-		wait_for_disconnect = false
+		wait_for_disconnect = false,
+		expectedServerGeneration,
+		spawnWorker
 	} = {}
 ) {
 	if (!['update', 'repair', 'uninstall'].includes(operation))
@@ -157,6 +341,17 @@ export async function queueOperation(
 		throw new Error(
 			'Local source snapshots are only accepted for explicit repair, never as a substitute for a checked update.'
 		);
+	if (operation === 'update') {
+		return queueCheckedUpdate(
+			{
+				checkId: check_id,
+				confirm,
+				waitForDisconnect: wait_for_disconnect,
+				retryPdf: retry_pdf
+			},
+			{ expectedServerGeneration, spawnWorker }
+		);
+	}
 	if (operation !== 'repair' && !confirm) throw new Error('Confirm the installation operation.');
 	const config = getInstallation(),
 		paths = operationPaths(config);
@@ -175,28 +370,19 @@ export async function queueOperation(
 			if (previous.operation === operation && !previous.reset_data) return previous;
 			throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
 		}
+		if (operation === 'repair') {
+			const liveSetup = await inspectLiveSetup(config, previous, readJson(paths.journal));
+			if (liveSetup.active)
+				throw branchError(
+					'LIVE_SETUP_ACTIVE',
+					liveSetup.pid
+						? `Live storage setup (PID ${liveSetup.pid}) is still running. Wait for it to finish before running Repair.`
+						: 'Live storage setup is still running. Wait for it to finish before running Repair.'
+				);
+		}
 		if (operation !== 'repair' && existsSync(paths.journal))
 			throw new Error('Repair the interrupted publication before another operation.');
-		let selected;
-		if (operation === 'update') {
-			const check = installedCheck(config);
-			if (check?.purpose && check.purpose !== 'update')
-				throw branchError('CHECK_PURPOSE', 'Review a normal update check before updating.');
-			if (
-				!check?.id ||
-				check.id !== check_id ||
-				check.error ||
-				check.installation_id !== config.installation_id ||
-				Date.now() - Date.parse(check.checked_at) > CHECK_TTL_MS
-			)
-				throw new Error('The update check is stale. Check again.');
-			if (check.target?.available !== true) throw new Error('No checked update is available.');
-			if (check.local.dirty)
-				throw new Error('Local source changes must be preserved/reviewed before updating.');
-			selected = check;
-		}
-		// Without a disconnect wait, refuse now instead of after a multi-minute build.
-		if (operation !== 'uninstall' && !(operation === 'update' && wait_for_disconnect)) {
+		if (operation !== 'uninstall') {
 			const blocking = await blockingClientLeases(config);
 			if (blocking.length) {
 				const hasGenuine = blocking.some((entry) => entry.status === 'genuine');
@@ -205,8 +391,8 @@ export async function queueOperation(
 					.map(formatLeaseDiagnostic)
 					.join(' ');
 				const lead = hasGenuine
-					? `An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday, then ${operation === 'update' ? 'update' : 'repair'}.`
-					: `Could not verify whether an assistant is connected to Saturday. Resolve the process lease below before trying to ${operation === 'update' ? 'update' : 'repair'}.`;
+					? 'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday, then repair.'
+					: 'Could not verify whether an assistant is connected to Saturday. Resolve the process lease below before trying to repair.';
 				throw Object.assign(new Error(`${lead}${extra ? ` ${extra}` : ''}`), {
 					code: 'MCP_CONNECTED'
 				});
@@ -216,14 +402,168 @@ export async function queueOperation(
 			const targets = ownedRemovalTargets(config, delete_data);
 			await assertSafeRemoval(targets);
 		}
-		return await enqueueWorkerOperation(config, paths, {
-			operation,
-			selected,
-			delete_data,
-			source,
-			retry_pdf,
-			wait_for_disconnect
-		});
+		return await enqueueWorkerOperation(
+			config,
+			paths,
+			{
+				operation,
+				selected: undefined,
+				delete_data,
+				source,
+				retry_pdf,
+				wait_for_disconnect: false
+			},
+			{ spawnWorker }
+		);
+	} finally {
+		await release();
+	}
+}
+export async function retryUpdateStart(
+	{ operationId } = {},
+	{ config: explicitConfig, start = startServer } = {}
+) {
+	const config = explicitConfig || getInstallation(),
+		paths = operationPaths(config);
+	await fs.mkdir(paths.root, { recursive: true, mode: 0o700 });
+	const release = await acquireDirectoryLock(paths.lock, { attempts: 20 });
+	if (!release)
+		throw branchError('OPERATION_BUSY', 'An installation operation is already running.');
+	try {
+		const state = readJson(paths.status);
+		if (
+			!state ||
+			state.format !== 'saturday.operation' ||
+			state.version !== 1 ||
+			state.installation_id !== config.installation_id
+		)
+			throw branchError('RETRY_MISMATCH', 'No saved update receipt matches this installation.');
+		if (operationId !== undefined && state.id !== operationId)
+			throw branchError(
+				'RETRY_MISMATCH',
+				'The saved update receipt changed. Refresh Settings before retrying.'
+			);
+		const interruptedCommitted =
+			activeStates.includes(state.status) &&
+			!state.error &&
+			state.publication?.outcome === 'committed' &&
+			(!state.pid || !alive(state.pid));
+		if (state.status !== 'restart_failed' && !interruptedCommitted)
+			throw branchError(
+				'RETRY_NOT_APPLICABLE',
+				'Retry start is only available after a committed update failed to restart.'
+			);
+		if (state.publication?.outcome !== 'committed' || !state.committed_target)
+			throw branchError(
+				'RETRY_UNCOMMITTED',
+				'Publication did not commit. Run Repair or check for updates instead.'
+			);
+		if (existsSync(paths.journal))
+			throw branchError(
+				'RECOVERY_REQUIRED',
+				'An unresolved publication journal exists. Run Repair instead of Retry start.'
+			);
+		const liveConfig = explicitConfig || getInstallation();
+		const target = state.committed_target;
+		if (liveConfig.installation_id !== state.installation_id)
+			throw branchError(
+				'TARGET_MISMATCH',
+				'Installed workspace no longer matches the update receipt.'
+			);
+		if (target.id && liveConfig.build?.id !== target.id)
+			throw branchError(
+				'TARGET_MISMATCH',
+				`Installed build (${liveConfig.build?.id ?? 'unknown'}) does not match the committed update (${target.id}).`
+			);
+		if (target.commit && SHA_RE.test(target.commit) && liveConfig.build?.commit !== target.commit)
+			throw branchError(
+				'TARGET_MISMATCH',
+				'Installed commit does not match the committed update receipt.'
+			);
+		if (target.release !== undefined && (liveConfig.release ?? null) !== (target.release ?? null))
+			throw branchError(
+				'TARGET_MISMATCH',
+				'Installed release does not match the committed update receipt.'
+			);
+		const endpoint = state.original_endpoint;
+		if (
+			!endpoint ||
+			!Number.isInteger(endpoint.port) ||
+			endpoint.port < 1 ||
+			endpoint.port > 65535 ||
+			typeof (endpoint.allowLan ?? endpoint.allow_lan) !== 'boolean'
+		)
+			throw branchError(
+				'ENDPOINT_MISMATCH',
+				'Saved update endpoint is missing or invalid. Start Saturday from the host shortcut.'
+			);
+		const requiredAllowLan = Boolean(endpoint.allowLan ?? endpoint.allow_lan);
+		const savedAllowLan = Boolean(readAccessSettings().allow_lan);
+		if (savedAllowLan !== requiredAllowLan)
+			throw branchError(
+				'LAN_MISMATCH',
+				'Saved LAN access differs from the update endpoint. Start Saturday from the host shortcut or align LAN settings first.'
+			);
+		state.status = 'restarting';
+		state.pid = process.pid;
+		state.step = 'Retrying start and verifying the installed build';
+		delete state.error;
+		delete state.error_code;
+		delete state.poll_url;
+		state.revision = (Number.isSafeInteger(state.revision) ? state.revision : 1) + 1;
+		await atomicJson(paths.status, state);
+		try {
+			const result = await start({
+				requiredEndpoint: {
+					port: endpoint.port,
+					allowLan: requiredAllowLan,
+					generation: endpoint.generation ?? null
+				},
+				expectedBuild: target,
+				strictPort: true,
+				retryOnce: true
+			});
+			state.url = result.url;
+			state.readiness = {
+				verified: true,
+				url: result.url,
+				port: result.port ?? endpoint.port,
+				allowLan: Boolean(result.allow_lan ?? requiredAllowLan),
+				generation: result.generation ?? null,
+				build_id: result.build?.id ?? target.id ?? null,
+				commit: result.build?.commit ?? target.commit ?? null,
+				checked_at: new Date().toISOString(),
+				attempts: result.attempts ?? 1
+			};
+			state.status = 'complete';
+			state.step = 'Installation ready; reconnect your assistant to load the new MCP code';
+			state.completed_at = new Date().toISOString();
+			state.reconnect_required = true;
+			state.revision += 1;
+			await atomicJson(paths.status, state);
+			await markCheckConsumed(paths, state.check_id, state.id);
+			return operationStatus(liveConfig);
+		} catch (err) {
+			state.status = 'restart_failed';
+			state.step = err.message;
+			state.error = err.message;
+			state.error_code =
+				typeof err.code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(err.code)
+					? err.code
+					: 'RESTART_FAILED';
+			state.url = null;
+			state.readiness = {
+				verified: false,
+				error: err.message,
+				error_code: state.error_code,
+				checked_at: new Date().toISOString(),
+				attempts: err.attempts ?? 1
+			};
+			state.completed_at = new Date().toISOString();
+			state.revision += 1;
+			await atomicJson(paths.status, state);
+			throw err;
+		}
 	} finally {
 		await release();
 	}

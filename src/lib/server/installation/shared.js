@@ -5,7 +5,8 @@ import { existsSync, readFileSync, lstatSync } from 'node:fs';
 import { join, dirname, relative, sep, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { BRANCH_REFS, getInstallation } from '../installation.js';
+import { BRANCH_REFS, getInstallation, atomicJson, inspectDirectoryLock } from '../installation.js';
+import { defaultProbePid, defaultProbeEndpoint } from '../process-leases.js';
 const repository = 'kennysantanu/saturday';
 const api = `https://api.github.com/repos/${repository}`;
 const SHA_RE = /^[a-f0-9]{40}$/;
@@ -82,6 +83,7 @@ export function operationPaths(config = getInstallation()) {
 		check: join(root, 'check.json'),
 		lock: join(root, 'lock'),
 		journal: join(root, 'publication.json'),
+		live_setup: join(root, 'live-setup.json'),
 		switch_export: join(root, 'switch-export.json'),
 		switch_export_lock: join(root, 'switch-export.lock')
 	};
@@ -93,6 +95,7 @@ function readJson(path) {
 	return JSON.parse(readFileSync(path, 'utf8'));
 }
 const alive = (pid) => {
+	if (!Number.isSafeInteger(pid) || pid < 1) return false;
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -100,8 +103,187 @@ const alive = (pid) => {
 		return e.code !== 'ESRCH';
 	}
 };
+function installedPackage(config) {
+	try {
+		const path = config?.code_root && join(config.code_root, 'package.json');
+		return path && existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+	} catch {
+		return null;
+	}
+}
+function shortCommit(commit) {
+	return typeof commit === 'string' && SHA_RE.test(commit) ? commit.slice(0, 12) : null;
+}
+function buildSnapshot(config, extra = {}) {
+	const pkg = installedPackage(config);
+	const commit = extra.commit ?? config?.build?.commit ?? null;
+	const id = extra.id ?? config?.build?.id ?? (commit ? `dev.${commit.slice(0, 12)}` : null);
+	return {
+		version: extra.version ?? config?.release ?? pkg?.version ?? null,
+		id,
+		commit,
+		dirty: extra.dirty ?? config?.build?.dirty ?? null,
+		release: extra.release !== undefined ? extra.release : (config?.release ?? null),
+		tracking_ref:
+			extra.tracking_ref !== undefined
+				? extra.tracking_ref
+				: (config?.tracking_ref ?? (config?.release ? null : 'main')),
+		distribution:
+			extra.distribution ?? config?.distribution ?? (config?.release ? 'release' : 'development')
+	};
+}
+function targetSnapshot(target) {
+	if (!target || typeof target !== 'object') return null;
+	const commit =
+		typeof target.commit === 'string' && SHA_RE.test(target.commit) ? target.commit : null;
+	return {
+		kind: target.kind ?? null,
+		version: target.release ?? target.version ?? null,
+		release: target.release ?? null,
+		ref: target.ref ?? null,
+		commit,
+		id: target.local_id ?? (commit ? `dev.${commit.slice(0, 12)}` : null),
+		url: target.url ?? null,
+		compare_url: target.compare_url ?? null,
+		direction: target.direction ?? null,
+		comparison: target.comparison ?? null,
+		held_back: target.held_back ?? null
+	};
+}
+function directoryLockOwnerPids(lockPath) {
+	const info = inspectDirectoryLock(lockPath);
+	return { present: info.present, livePids: info.livePids, freshEmpty: info.freshEmpty };
+}
+function isDirectoryLockLive(lockPath) {
+	return !inspectDirectoryLock(lockPath).clear;
+}
+function hasLiveSetupIdentity(record) {
+	return Boolean(
+		record &&
+		typeof record === 'object' &&
+		Number.isSafeInteger(record.pid) &&
+		record.pid >= 1 &&
+		typeof record.instance_id === 'string' &&
+		record.instance_id &&
+		typeof record.secret === 'string' &&
+		SHA256_RE.test(record.secret) &&
+		Number.isInteger(record.identity_port) &&
+		record.identity_port >= 1 &&
+		record.identity_port <= 65535
+	);
+}
+function sanitizeLiveSetup(record) {
+	if (!record || typeof record !== 'object') return null;
+	const { secret: _secret, ...rest } = record;
+	return rest;
+}
+function activeLiveSetupPid(config, operation = null, journal = null) {
+	for (const candidate of [journal?.live_setup?.pid, operation?.live_setup?.pid]) {
+		if (alive(candidate)) return candidate;
+	}
+	if (config?.descriptor_path) {
+		const lock = inspectDirectoryLock(`${config.descriptor_path}.lock`);
+		if (lock.livePids.length > 0) return lock.livePids[0];
+	}
+	return null;
+}
+export async function inspectLiveSetup(
+	config = getInstallation(),
+	operation = null,
+	journal = null,
+	{ probePid = defaultProbePid, probeEndpoint = defaultProbeEndpoint } = {}
+) {
+	let op = operation;
+	let jrn = journal;
+	let fileIdentity = null;
+	if (config?.descriptor_path) {
+		const paths = operationPaths(config);
+		if (op === null) {
+			try {
+				op = readJson(paths.status);
+			} catch {
+				op = null;
+			}
+		}
+		if (jrn === null) {
+			try {
+				jrn = readJson(paths.journal);
+			} catch {
+				jrn = null;
+			}
+		}
+		try {
+			fileIdentity = readJson(paths.live_setup);
+		} catch {
+			fileIdentity = null;
+		}
+	}
+	const stalePids = new Set();
+	for (const record of [fileIdentity, jrn?.live_setup, op?.live_setup]) {
+		if (!hasLiveSetupIdentity(record)) continue;
+		const pidState = probePid(record.pid);
+		if (pidState === 'dead') {
+			stalePids.add(record.pid);
+			continue;
+		}
+		if (pidState === 'eperm') {
+			return { active: true, pid: record.pid, verified: false, reason: 'pid_permission_denied' };
+		}
+		if (pidState !== 'alive') {
+			return { active: true, pid: record.pid, verified: false, reason: 'pid_probe_failed' };
+		}
+		const probe = await probeEndpoint({
+			port: record.identity_port,
+			pid: record.pid,
+			instance_id: record.instance_id,
+			secret: record.secret
+		});
+		if (probe.status === 'genuine') {
+			return { active: true, pid: record.pid, verified: true, reason: probe.reason };
+		}
+		if (probe.status === 'stale') {
+			stalePids.add(record.pid);
+			continue;
+		}
+		return { active: true, pid: record.pid, verified: false, reason: probe.reason };
+	}
+	for (const candidate of [jrn?.live_setup?.pid, op?.live_setup?.pid]) {
+		if (!Number.isSafeInteger(candidate) || candidate < 1 || stalePids.has(candidate)) continue;
+		if (probePid(candidate) !== 'dead') {
+			return { active: true, pid: candidate, verified: false, reason: 'pid_only' };
+		}
+	}
+	if (config?.descriptor_path) {
+		const lock = inspectDirectoryLock(`${config.descriptor_path}.lock`);
+		for (const pid of lock.livePids) {
+			if (!stalePids.has(pid)) {
+				return { active: true, pid, verified: false, reason: 'descriptor_lock' };
+			}
+		}
+		if (lock.freshEmpty) {
+			return { active: true, pid: null, verified: false, reason: 'descriptor_lock_starting' };
+		}
+	}
+	return { active: false, pid: null, verified: true, reason: 'none' };
+}
+async function markCheckConsumed(paths, checkId, operationId) {
+	if (!checkId) return;
+	try {
+		const current = readJson(paths.check);
+		if (current && current.id === checkId && !current.consumed_at) {
+			await atomicJson(paths.check, {
+				...current,
+				consumed_at: new Date().toISOString(),
+				consumed_operation_id: operationId
+			});
+		}
+	} catch {
+		// Best-effort check consumption; operation.json remains authoritative.
+	}
+}
 export function operationStatus(config = getInstallation()) {
-	const state = readJson(operationPaths(config).status);
+	const paths = operationPaths(config);
+	const state = readJson(paths.status);
 	if (!state) return null;
 	if (
 		state.format !== 'saturday.operation' ||
@@ -109,17 +291,34 @@ export function operationStatus(config = getInstallation()) {
 		state.installation_id !== config.installation_id
 	)
 		throw new Error('Unsupported installation operation state.');
+	const liveSetupPid = activeLiveSetupPid(config, state, null);
+	const deadActive =
+		activeStates.includes(state.status) && !state.error && state.pid && !alive(state.pid);
+	const status = deadActive
+		? state.publication?.outcome === 'committed' && !existsSync(paths.journal)
+			? 'restart_failed'
+			: 'interrupted'
+		: state.status;
+	const isStillActive = activeStates.includes(status) && !state.error;
 	return {
 		id: state.id,
 		operation: state.operation,
-		status:
-			activeStates.includes(state.status) && !state.error && state.pid && !alive(state.pid)
-				? 'interrupted'
-				: state.status,
+		status,
+		revision: Number.isSafeInteger(state.revision) && state.revision >= 1 ? state.revision : 1,
+		check_id: state.check_id ?? null,
+		consumed_check_id: state.consumed_check_id ?? null,
 		step: state.step,
 		error: state.error,
 		error_code: state.error_code,
 		target: state.target,
+		previous_build: state.previous_build ?? null,
+		target_build: state.target_build ?? null,
+		committed_target: state.committed_target ?? null,
+		original_endpoint: state.original_endpoint ?? null,
+		publication: state.publication ?? null,
+		readiness: state.readiness ?? null,
+		live_setup: sanitizeLiveSetup(state.live_setup),
+		live_setup_active: Boolean(liveSetupPid),
 		started_at: state.started_at,
 		completed_at: state.completed_at,
 		logs: state.log,
@@ -127,7 +326,7 @@ export function operationStatus(config = getInstallation()) {
 		reconnect_required: state.reconnect_required,
 		configuration_changed: state.configuration_changed,
 		warning: state.warning,
-		poll_url: state.poll_url,
+		poll_url: isStillActive ? state.poll_url : undefined,
 		retained_paths: state.retained_paths,
 		url: state.url,
 		...(state.reset_data === true
@@ -179,6 +378,11 @@ async function candidateMetadata(commit, request, target, { reset_data = false }
 			throw branchError(
 				'CANDIDATE_METADATA',
 				'This candidate does not support password login. Keep the current build or explicitly disable password login before changing to an older build.'
+			);
+		if (pkg.saturday.strict_port_api !== 1)
+			throw branchError(
+				'CANDIDATE_METADATA',
+				'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
 			);
 	}
 	if (
@@ -436,6 +640,15 @@ export {
 	isSafeZipBasename,
 	currentTrackedRef,
 	activeStates,
+	alive,
+	installedPackage,
+	shortCommit,
+	buildSnapshot,
+	targetSnapshot,
+	directoryLockOwnerPids,
+	isDirectoryLockLive,
+	activeLiveSetupPid,
+	markCheckConsumed,
 	readJson,
 	github,
 	candidateMetadata,

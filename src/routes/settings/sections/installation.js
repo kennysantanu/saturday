@@ -5,16 +5,26 @@ import {
 	assistantConnectionNotice,
 	CHECK_TTL_MS
 } from '$lib/server/installation-operations.js';
-import { accessCookieName, localBrowser, sameOrigin } from '$lib/server/access-settings.js';
-import { validServerSession } from '$lib/server/server-lifecycle.js';
+import {
+	accessCookieName,
+	localBrowser,
+	readAccessSettings,
+	sameOrigin
+} from '$lib/server/access-settings.js';
+import { validServerSession, networkSummary } from '$lib/server/server-lifecycle.js';
 import { getInstallation } from '$lib/server/installation.js';
+import { applicationVersion, buildInfo } from '$lib/server/compatibility.js';
 import { fail } from '@sveltejs/kit';
 import { publicBackupError, BackupError } from '$lib/server/backups.js';
 const {
 	checkUpdates,
+	readUpdateView,
 	installedCheck,
 	operationStatus,
+	inspectLiveSetup,
 	queueOperation,
+	queueCheckedUpdate,
+	retryUpdateStart,
 	listBranches,
 	branchCompatibility,
 	queueBranchSwitch,
@@ -26,48 +36,126 @@ const {
 	setLoginStartup
 } = localPlatform;
 export function loadServer(event) {
+	const controlsAvailable = Boolean(process.env.SATURDAY_SERVER_TOKEN) && localBrowser(event);
 	let server;
 	try {
-		server = {
-			...serverSummary(),
-			controlsAvailable: Boolean(process.env.SATURDAY_SERVER_TOKEN) && localBrowser(event)
-		};
+		const summary = serverSummary();
+		server = controlsAvailable
+			? { ...summary, controlsAvailable: true }
+			: {
+					managed: summary.managed,
+					status: summary.status,
+					controlsAvailable: false,
+					error: summary.error
+				};
 	} catch (e) {
 		server = { managed: false, status: 'unavailable', controlsAvailable: false, error: e.message };
 	}
 	return server;
 }
-export async function loadInstallationState(installation, server) {
+async function buildAuthorizedUpdateView(
+	event,
+	{ installation, server, network, assistantConnection } = {}
+) {
+	const resolvedInstallation = installation || getInstallation();
+	let resolvedServer = server;
+	if (!resolvedServer) {
+		try {
+			resolvedServer = serverSummary();
+		} catch {
+			resolvedServer = null;
+		}
+	}
+	let resolvedNetwork = network;
+	if (!resolvedNetwork) {
+		try {
+			resolvedNetwork = networkSummary(readAccessSettings(), Number(event?.url?.port || 80));
+		} catch {
+			resolvedNetwork = null;
+		}
+	}
+	let resolvedAssistant = assistantConnection;
+	if (resolvedAssistant === undefined) {
+		try {
+			resolvedAssistant = await assistantConnectionNotice(resolvedInstallation);
+		} catch {
+			resolvedAssistant = null;
+		}
+	}
+	let liveSetupActive = false;
+	try {
+		liveSetupActive = (await inspectLiveSetup(resolvedInstallation)).active;
+	} catch {
+		liveSetupActive = false;
+	}
+	return readUpdateView(resolvedInstallation, {
+		currentBuild: { ...buildInfo, version: applicationVersion },
+		currentGeneration: process.env.SATURDAY_SERVER_GENERATION ?? resolvedServer?.generation ?? null,
+		assistantConnection: resolvedAssistant,
+		network: resolvedNetwork,
+		server: resolvedServer,
+		liveSetupActive
+	});
+}
+export async function loadInstallationState(
+	installation,
+	server,
+	{ authorizedLoopback = false, network = null } = {}
+) {
 	let installationOperation = null,
 		rawCheck = null,
 		updateCheck = null,
 		updateCheckExpired = false,
 		assistantConnected = false,
 		assistantNotice = null,
+		assistantConnection = null,
+		updateView = null,
 		installationError = null,
 		deleteDataPaths = [],
 		deletionUnavailable = null;
-	try {
-		installationOperation = operationStatus();
-		rawCheck = installedCheck();
-		updateCheck =
-			rawCheck && (!rawCheck.purpose || rawCheck.purpose === 'update') ? rawCheck : null;
-		updateCheckExpired = Boolean(
-			updateCheck?.checked_at && Date.now() - Date.parse(updateCheck.checked_at) > CHECK_TTL_MS
-		);
+	if (authorizedLoopback) {
 		try {
-			const connection = await assistantConnectionNotice(installation);
-			assistantConnected = connection.connected;
-			assistantNotice = connection.notice;
-		} catch {
-			// Lease inspection is advisory; the controller still enforces disconnection.
+			installationOperation = operationStatus();
+			rawCheck = installedCheck();
+			updateCheck =
+				rawCheck && (!rawCheck.purpose || rawCheck.purpose === 'update') ? rawCheck : null;
+			updateCheckExpired = Boolean(
+				updateCheck?.checked_at && Date.now() - Date.parse(updateCheck.checked_at) > CHECK_TTL_MS
+			);
+			try {
+				const connection = await assistantConnectionNotice(installation);
+				assistantConnection = connection;
+				assistantConnected = connection.connected;
+				assistantNotice = connection.notice;
+			} catch {
+				// Lease inspection is advisory; the controller still enforces disconnection.
+			}
+			let liveSetupActive = false;
+			try {
+				liveSetupActive = (await inspectLiveSetup(installation)).active;
+			} catch {
+				liveSetupActive = false;
+			}
+			updateView = readUpdateView(installation, {
+				currentBuild: { ...buildInfo, version: applicationVersion },
+				currentGeneration: process.env.SATURDAY_SERVER_GENERATION ?? server?.generation ?? null,
+				assistantConnection,
+				network,
+				server,
+				liveSetupActive
+			});
+			deleteDataPaths = ownedRemovalTargets(installation, true);
+		} catch (e) {
+			deletionUnavailable = e.message;
 		}
-		deleteDataPaths = ownedRemovalTargets(installation, true);
-	} catch (e) {
-		deletionUnavailable = e.message;
 	}
 	let branchSwitch = null;
-	if (installation.mode === 'managed' && installation.descriptor_path && server.controlsAvailable) {
+	if (
+		authorizedLoopback &&
+		installation.mode === 'managed' &&
+		installation.descriptor_path &&
+		server.controlsAvailable
+	) {
 		const currentRef = installation.tracking_ref ?? (installation.release ? null : 'main');
 		let review = null;
 		let reviewExpired = false;
@@ -111,6 +199,7 @@ export async function loadInstallationState(installation, server) {
 		installationOperation,
 		updateCheck,
 		updateCheckExpired,
+		updateView,
 		branchSwitch,
 		assistantConnected,
 		assistantNotice,
@@ -183,9 +272,85 @@ export const installationActions = {
 			return fail(403, { installationError: 'Use this installation’s local browser session.' });
 		try {
 			await checkUpdates();
-			return { updatesChecked: true };
+			return { updatesChecked: true, updateView: await buildAuthorizedUpdateView(event) };
 		} catch (e) {
-			return fail(409, { installationError: e.message });
+			let updateView = null;
+			try {
+				updateView = await buildAuthorizedUpdateView(event);
+			} catch {
+				// Keep action error even if state cannot be read.
+			}
+			return fail(409, {
+				installationError: e.message,
+				installationCode: e.code,
+				...(updateView ? { updateView } : {})
+			});
+		}
+	},
+	startUpdate: async (event) => {
+		if (!installationAuthorized(event))
+			return fail(403, { installationError: 'Use this installation’s local browser session.' });
+		try {
+			const values = await event.request.formData();
+			const rawCheckId = values.get('check_id');
+			const checkId = typeof rawCheckId === 'string' ? rawCheckId : '';
+			const rawGeneration = values.get('server_generation');
+			const expectedServerGeneration =
+				typeof rawGeneration === 'string' && rawGeneration ? rawGeneration : undefined;
+			const waitForDisconnect = values.has('wait_for_disconnect')
+				? values.get('wait_for_disconnect') === 'true'
+				: true;
+			const result = await queueCheckedUpdate(
+				{
+					checkId,
+					confirm: values.get('confirm') === 'true',
+					waitForDisconnect
+				},
+				{ expectedServerGeneration }
+			);
+			return {
+				installationOperation: result,
+				updateView: await buildAuthorizedUpdateView(event)
+			};
+		} catch (e) {
+			let updateView = null;
+			try {
+				updateView = await buildAuthorizedUpdateView(event);
+			} catch {
+				// Keep action error even if state cannot be read.
+			}
+			return fail(409, {
+				installationError: e.message,
+				installationCode: e.code,
+				...(updateView ? { updateView } : {})
+			});
+		}
+	},
+	retryUpdateStart: async (event) => {
+		if (!installationAuthorized(event))
+			return fail(403, { installationError: 'Use this installation’s local browser session.' });
+		try {
+			const values = await event.request.formData();
+			const rawOperationId = values.get('operation_id');
+			const operationId =
+				typeof rawOperationId === 'string' && rawOperationId ? rawOperationId : undefined;
+			const result = await retryUpdateStart({ operationId });
+			return {
+				installationOperation: result,
+				updateView: await buildAuthorizedUpdateView(event)
+			};
+		} catch (e) {
+			let updateView = null;
+			try {
+				updateView = await buildAuthorizedUpdateView(event);
+			} catch {
+				// Keep action error even if state cannot be read.
+			}
+			return fail(409, {
+				installationError: e.message,
+				installationCode: e.code,
+				...(updateView ? { updateView } : {})
+			});
 		}
 	},
 	branches: async (event) => {
@@ -306,17 +471,34 @@ export const installationActions = {
 				deleteData = values.get('delete_data') === 'on';
 			if (deleteData && values.get('confirmation') !== 'DELETE DATA')
 				throw new Error('Type DELETE DATA to confirm permanent deletion.');
+			const rawGeneration = values.get('server_generation');
+			const expectedServerGeneration =
+				typeof rawGeneration === 'string' && rawGeneration ? rawGeneration : undefined;
 			const result = await queueOperation(operation, {
 				check_id: String(values.get('check_id') || ''),
 				confirm: values.get('confirm') === 'true',
 				delete_data: deleteData,
 				retry_pdf: operation === 'repair',
 				// Settings updates wait for the assistant to disconnect after staging.
-				wait_for_disconnect: values.get('wait_for_disconnect') === 'true'
+				wait_for_disconnect: values.get('wait_for_disconnect') === 'true',
+				expectedServerGeneration
 			});
-			return { installationOperation: result };
+			return {
+				installationOperation: result,
+				updateView: await buildAuthorizedUpdateView(event)
+			};
 		} catch (e) {
-			return fail(409, { installationError: e.message });
+			let updateView = null;
+			try {
+				updateView = await buildAuthorizedUpdateView(event);
+			} catch {
+				// Keep action error even if state cannot be read.
+			}
+			return fail(409, {
+				installationError: e.message,
+				installationCode: e.code,
+				...(updateView ? { updateView } : {})
+			});
 		}
 	},
 	loginStartup: async (event) => {

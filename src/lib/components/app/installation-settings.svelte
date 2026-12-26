@@ -1,11 +1,12 @@
 <script lang="ts">
 	import { checkAuthResponse } from '$lib/auth-notice.svelte';
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { applyAction, deserialize, enhance } from '$app/forms';
 	import { withPending, focusFirstError, trackChanges } from '$lib/forms';
 	import { formatBytes, formatDateTime } from '$lib/format';
 	import {
 		activeInstallationStates,
+		createProgressGuard,
 		pollInstallationProgress
 	} from '$lib/installation-progress.js';
 	import { parseReleaseNotes } from '$lib/release-notes.js';
@@ -21,7 +22,20 @@
 	let updateDialog = $state(false),
 		uninstallDialog = $state(false),
 		deleteUserData = $state(false);
+	let updateButtonRef = $state<HTMLButtonElement | null>(null);
 	let installationProgress = $state<any>(null);
+	let liveView = $state<any>(null);
+	let recoveredOperation = $state<any>(null);
+	let pollRestartNonce = $state(0);
+	let pollingActive = false;
+	let dismissFormError = $state(false);
+	let checkingUpdates = $state(false);
+	let statusCheckPending = $state(false);
+	let statusGuard = createProgressGuard(null);
+	$effect(() => {
+		void form;
+		dismissFormError = false;
+	});
 	let advancedOpen = $state(false);
 	let advancedTouched = $state(false);
 	let branchList = $state<any>(null);
@@ -66,18 +80,336 @@
 			? selectedRef
 			: (form?.branchReview?.target?.ref ?? data.branchSwitch?.review?.target?.ref ?? '')
 	);
-	const activeOperation = $derived(installationProgress || data.installationOperation);
+	const activeOperation = $derived(
+		installationProgress ||
+			recoveredOperation ||
+			form?.installationOperation ||
+			data.installationOperation
+	);
+	const baseUpdateView = $derived(form?.updateView ?? data.updateView ?? null);
+	function viewFromProgress(progress: any, fallback: any) {
+		if (!progress || typeof progress !== 'object') return fallback;
+		const connectionLost = Boolean(progress.connectionLost);
+		const lastConfirmedStep = progress.lastConfirmedStep || progress.step || '';
+		if (
+			progress.update_view &&
+			typeof progress.update_view === 'object' &&
+			(!progress.error || progress.update_view.tone === 'error')
+		) {
+			return {
+				...progress.update_view,
+				connectionLost,
+				lastConfirmedStep: lastConfirmedStep || progress.update_view.step || ''
+			};
+		}
+		const base = fallback || {};
+		const status = progress.status;
+		if (
+			status === 'restart_failed' ||
+			(status === 'interrupted' && progress.publication?.outcome === 'committed')
+		) {
+			const built =
+				progress.committed_target?.release ||
+				progress.committed_target?.version ||
+				progress.committed_target?.id ||
+				base.installed?.display ||
+				'the installed build';
+			return {
+				...base,
+				state: 'restart_failed',
+				tone: 'error',
+				title: 'Restart failed',
+				reason: `Saturday installed ${built}, but could not verify its restart on the original address. ${progress.error || progress.step || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'}`,
+				step: progress.step ?? null,
+				operation: { ...(base.operation || {}), ...progress },
+				action: { kind: 'retry_start', label: 'Retry start', operationId: progress.id },
+				connectionLost: false
+			};
+		}
+		if (
+			status === 'interrupted' &&
+			progress.operation === 'update' &&
+			progress.publication?.outcome === 'unchanged'
+		) {
+			return {
+				...base,
+				state: 'failed',
+				tone: 'error',
+				title: 'Update interrupted before changes',
+				reason:
+					'The update worker stopped before changing Saturday. Your installed build and data are unchanged.',
+				step: progress.step ?? null,
+				operation: { ...(base.operation || {}), ...progress },
+				action: { kind: 'check', label: 'Check again' },
+				connectionLost: false
+			};
+		}
+		if (status === 'recovery_required' || status === 'interrupted') {
+			return {
+				...base,
+				state: 'recovery_required',
+				tone: 'error',
+				title: 'Repair needed',
+				reason:
+					progress.operation === 'uninstall'
+						? 'The uninstall stopped partway. Some integrations or files may already have been removed. Run Repair to inspect or finish safely; it never resets records.'
+						: progress.reset_data
+							? 'The branch move stopped partway. Installation data may already have been cleared. Keep your downloaded backup. Run Repair to finish preparing the selected branch; Repair will not restore the downloaded backup automatically.'
+							: 'The operation stopped partway. Your data is retained, and recovery snapshots are kept. Run Repair to finish safely; it never resets records.',
+				step: progress.step ?? null,
+				operation: { ...(base.operation || {}), ...progress },
+				action: { kind: 'repair', label: 'Repair now' },
+				connectionLost: false
+			};
+		}
+		if (status === 'complete') {
+			return {
+				...base,
+				state: 'ready',
+				tone: 'info',
+				title:
+					progress.operation === 'uninstall'
+						? 'Saturday uninstalled'
+						: progress.operation === 'repair'
+							? 'Repair complete'
+							: 'Update ready',
+				reason:
+					progress.operation === 'uninstall'
+						? progress.retained_paths?.length
+							? 'The UI is stopped. Your data and backups are retained for reinstall.'
+							: 'The UI is stopped. The confirmed owned data was removed.'
+						: progress.step ||
+							'Saturday is ready. Reconnect your assistant to load the new MCP code.',
+				step: progress.step ?? null,
+				operation: { ...(base.operation || {}), ...progress },
+				action:
+					progress.operation === 'uninstall'
+						? { kind: 'none' }
+						: { kind: 'check', label: 'Check for updates' },
+				connectionLost: false
+			};
+		}
+		if (progress.error || status === 'failed') {
+			const title =
+				progress.error_code === 'MCP_CONNECTED'
+					? progress.error?.startsWith('Could not verify')
+						? 'Assistant connection unverified'
+						: 'Assistant still connected'
+					: progress.operation === 'update'
+						? 'Update failed'
+						: 'Installation operation failed';
+			return {
+				...base,
+				state: 'failed',
+				tone: 'error',
+				title,
+				reason: progress.error || progress.step || 'The operation failed.',
+				step: progress.step ?? null,
+				operation: { ...(base.operation || {}), ...progress },
+				action: { kind: 'check', label: 'Check again' },
+				connectionLost: false
+			};
+		}
+		const isRestarting = status === 'restarting';
+		const title = isRestarting
+			? 'Restarting and verifying Saturday'
+			: progress.operation === 'repair'
+				? 'Repairing installation'
+				: progress.operation === 'uninstall'
+					? 'Uninstalling Saturday'
+					: 'Updating Saturday';
+		return {
+			...base,
+			state: isRestarting ? 'restarting' : 'updating',
+			phase: status,
+			tone: 'info',
+			title,
+			reason: connectionLost
+				? lastConfirmedStep || progress.step || title
+				: progress.step || lastConfirmedStep || title,
+			step: connectionLost
+				? lastConfirmedStep || progress.step || title
+				: progress.step || lastConfirmedStep || title,
+			operation: { ...(base.operation || {}), ...progress },
+			action: connectionLost ? { kind: 'refresh', label: 'Check status again' } : { kind: 'none' },
+			connectionLost,
+			lastConfirmedStep
+		};
+	}
+	const effectiveUpdateView = $derived.by(() => {
+		if (!baseUpdateView) return null;
+		if (checkingUpdates) {
+			return {
+				...baseUpdateView,
+				state: 'checking',
+				tone: 'info',
+				title: 'Checking for updates',
+				reason: 'Checking GitHub for a verified, compatible Saturday build.',
+				step: null,
+				assistantWarning: null,
+				action: { kind: 'none' },
+				connectionLost: false
+			};
+		}
+		let view = liveView ?? baseUpdateView;
+		if (installationProgress) {
+			view = viewFromProgress(installationProgress, view);
+		}
+		const actionError =
+			form?.installationError && !dismissFormError ? String(form.installationError) : null;
+		if (actionError) {
+			return {
+				...view,
+				tone: 'error',
+				title: view.tone === 'error' ? view.title : 'Installation operation failed',
+				actionError
+			};
+		}
+		return view;
+	});
 	// The controller refuses updates until Repair finishes an interrupted publication.
 	const repairPending = $derived(
-		['recovery_required', 'interrupted'].includes(activeOperation?.status)
+		effectiveUpdateView
+			? effectiveUpdateView.state === 'recovery_required'
+			: activeOperation?.status === 'recovery_required'
 	);
 	const operationActive = $derived(
 		Boolean(
-			activeOperation &&
-			activeInstallationStates.includes(activeOperation.status) &&
-			!activeOperation.error
+			(effectiveUpdateView && ['updating', 'restarting'].includes(effectiveUpdateView.state)) ||
+			(activeOperation &&
+				activeInstallationStates.includes(activeOperation.status) &&
+				!activeOperation.error)
 		)
 	);
+	function operationSeedFromView(view: any) {
+		const op = view?.operation;
+		if (!op || !activeInstallationStates.includes(op.status) || op.error) return null;
+		return {
+			id: op.id,
+			revision: op.revision ?? 1,
+			operation: op.operation,
+			status: op.status,
+			step: op.step || view.step || '',
+			poll_url: op.pollUrl ?? null,
+			started_at: op.startedAt ?? null,
+			completed_at: op.completedAt ?? null,
+			url: op.url ?? null,
+			update_view: view
+		};
+	}
+	async function checkStatusAgain() {
+		if (statusCheckPending) return;
+		statusCheckPending = true;
+		const seq = statusGuard.begin();
+		const currentOp = installationProgress || effectiveUpdateView?.operation || activeOperation;
+		const currentActive = Boolean(
+			currentOp && activeInstallationStates.includes(currentOp.status) && !currentOp.error
+		);
+		const fallbackPollUrl =
+			!data.access.password_enabled && currentActive
+				? currentOp?.poll_url || currentOp?.pollUrl || null
+				: null;
+		let recovered = false;
+		try {
+			try {
+				const response = await fetch('/settings/installation?view=1', {
+					credentials: 'include',
+					cache: 'no-store',
+					signal: AbortSignal.timeout(4000)
+				});
+				checkAuthResponse(response);
+				if (response.ok) {
+					const payload = await response.json();
+					if (pageDestroyed) return;
+					if (payload && typeof payload === 'object') {
+						const incomingOp = payload.operation || payload;
+						if (statusGuard.accept(incomingOp, seq)) {
+							dismissFormError = true;
+							liveView = { ...payload, connectionLost: false };
+							const activeSeed = operationSeedFromView(payload);
+							if (activeSeed) {
+								installationProgress = {
+									...activeSeed,
+									connectionLost: false,
+									lastConfirmedStep: activeSeed.step || currentOp?.lastConfirmedStep || ''
+								};
+								recoveredOperation = activeSeed;
+								if (!pollingActive) pollRestartNonce += 1;
+							} else {
+								recoveredOperation = null;
+								installationProgress = null;
+							}
+						}
+						recovered = true;
+					}
+				}
+			} catch {
+				// Same-origin server may be stopped during an active passwordless update; fall back below.
+			}
+			if (!recovered && fallbackPollUrl) {
+				try {
+					const response = await fetch(fallbackPollUrl, {
+						credentials: 'include',
+						cache: 'no-store',
+						signal: AbortSignal.timeout(4000)
+					});
+					if (response.ok) {
+						const payload = await response.json();
+						if (pageDestroyed) return;
+						if (payload && typeof payload === 'object' && statusGuard.accept(payload, seq)) {
+							dismissFormError = true;
+							installationProgress = {
+								...payload,
+								connectionLost: false,
+								lastConfirmedStep: payload.step || currentOp?.lastConfirmedStep || ''
+							};
+							if (payload.update_view && !payload.error) liveView = payload.update_view;
+							if (activeInstallationStates.includes(payload.status) && !payload.error) {
+								recoveredOperation = payload;
+								if (!pollingActive) pollRestartNonce += 1;
+							} else {
+								recoveredOperation = null;
+							}
+							if (
+								payload.url &&
+								payload.operation !== 'uninstall' &&
+								payload.status !== 'restart_failed' &&
+								(payload.status === 'complete' || payload.error)
+							) {
+								window.location.assign(`${payload.url}/settings#updates`);
+							}
+							recovered = true;
+						}
+					}
+				} catch {
+					// Fall through to connection-lost state below.
+				}
+			}
+			if (!recovered && !pageDestroyed) {
+				const lastStep =
+					installationProgress?.lastConfirmedStep ||
+					installationProgress?.step ||
+					effectiveUpdateView?.step ||
+					'';
+				if (installationProgress) {
+					installationProgress = {
+						...installationProgress,
+						step: lastStep || installationProgress.step,
+						lastConfirmedStep: lastStep,
+						connectionLost: true
+					};
+				} else if (effectiveUpdateView) {
+					liveView = {
+						...effectiveUpdateView,
+						connectionLost: true,
+						lastConfirmedStep: lastStep
+					};
+				}
+			}
+		} finally {
+			if (!pageDestroyed) statusCheckPending = false;
+		}
+	}
 	const branchCurrentRef = $derived(
 		effectiveBranchList?.current_ref ??
 			data.branchSwitch?.currentRef ??
@@ -376,46 +708,60 @@
 	$effect(() => {
 		if (form?.serverOperation) void reconnectServer(form.serverOperation);
 	});
-	// Branch builds show their package version with ref and commit for exact identity.
-	const targetLabel = (target: any) => {
-		const commit = target?.commit?.slice(0, 12);
-		if (target?.release) return target.release;
-		const refCommit = target?.ref && commit ? `${target.ref}@${commit}` : commit;
-		return target?.version ? `${target.version} (${refCommit})` : refCommit;
-	};
-	// Strip CLI-only repair hints from server update notes shown in Settings.
-	const uiTargetNotes = (target: any) => {
-		if (!target?.notes) return '';
-		if (target.kind === 'development' && target.direction === 'behind') {
-			return String(target.notes)
-				.replace(/\s*Use\s+repair\s+--source\s+instead\s+of\s+updating\.?/i, '')
-				.trim();
-		}
-		return String(target.notes);
-	};
+	const seedOperation = $derived(
+		recoveredOperation || form?.installationOperation || data.installationOperation
+	);
+	const activePollKey = $derived(
+		seedOperation && activeInstallationStates.includes(seedOperation.status) && !seedOperation.error
+			? `${seedOperation.id}:${seedOperation.operation}:${seedOperation.poll_url || ''}:${pollRestartNonce}`
+			: ''
+	);
 	$effect(() => {
-		const operation = form?.installationOperation || data.installationOperation;
-		if (operation && activeInstallationStates.includes(operation.status) && !operation.error) {
-			let cancelled = false;
-			void pollInstallationProgress({
-				initial: operation,
-				passwordLogin: data.access.password_enabled,
-				request: (path) =>
-					fetch(path, {
-						credentials: 'include',
-						cache: 'no-store',
-						signal: AbortSignal.timeout(2000)
-					}),
-				navigate: (url) => window.location.assign(url),
-				report: (progress) => (installationProgress = progress),
-				cancelled: () => cancelled
-			});
-			return () => {
-				cancelled = true;
-			};
-		}
+		if (!activePollKey) return;
+		const operation = untrack(() => seedOperation);
+		if (!operation || !activeInstallationStates.includes(operation.status) || operation.error)
+			return;
+		let cancelled = false;
+		pollingActive = true;
+		statusGuard.reset(operation);
+		void pollInstallationProgress({
+			initial: operation,
+			passwordLogin: data.access.password_enabled,
+			request: (path) =>
+				fetch(path, {
+					credentials: 'include',
+					cache: 'no-store',
+					signal: AbortSignal.timeout(2000)
+				}),
+			navigate: (url) => window.location.assign(url),
+			report: (progress) => {
+				const seq = statusGuard.begin();
+				if (progress?.connectionLost || statusGuard.accept(progress, seq)) {
+					installationProgress = progress;
+					if (progress?.update_view && !progress?.error) liveView = progress.update_view;
+					else if (progress?.error) liveView = null;
+				}
+			},
+			cancelled: () => cancelled
+		}).finally(() => {
+			if (!cancelled) pollingActive = false;
+		});
+		return () => {
+			cancelled = true;
+			pollingActive = false;
+		};
 	});
 </script>
+
+<svelte:head>
+	<noscript
+		><style>
+			.updates-js-only {
+				display: none !important;
+			}
+		</style></noscript
+	>
+</svelte:head>
 
 <!-- Release notes render as text elements only; parseReleaseNotes never produces HTML. -->
 {#snippet inlines(parts: any[])}
@@ -436,223 +782,355 @@
 >
 	<div class="status-row">
 		<p class="status-label">Installed</p>
-		<p class="status-value select-text">
-			{data.applicationVersion}
+		<p class="status-value break-all select-text">
+			{effectiveUpdateView?.installed?.display || data.applicationVersion}
 		</p>
 	</div>
-	{#if form?.installationError}<Notice tone="error" title="Installation operation failed"
-			>{form.installationError}</Notice
-		>{/if}
-	{#if data.updateCheck?.error}<Notice tone="error" title="Update check failed"
-			>{data.updateCheck.error}</Notice
-		>{/if}
-	{#if installationProgress || data.installationOperation}
-		{@const operation = installationProgress || data.installationOperation}
-		<Notice
-			tone={operation.error || repairPending ? 'error' : 'info'}
-			title={repairPending
-				? 'Repair needed'
-				: operation.error_code === 'MCP_CONNECTED'
-					? operation.error?.startsWith('Could not verify')
-						? 'Assistant connection unverified'
-						: 'Assistant still connected'
-					: operation.operation === 'uninstall' && operation.status === 'complete'
-						? 'Saturday uninstalled'
-						: 'Installation status'}
+	{#if effectiveUpdateView}
+		{@const view = effectiveUpdateView}
+		{@const target = view.target}
+		{@const visibleNotes = target?.notes || ''}
+		<div
+			class="space-y-3"
+			data-update-status-region
+			data-update-state={view.state}
+			aria-busy={['checking', 'updating', 'restarting'].includes(view.state) || statusCheckPending
+				? 'true'
+				: 'false'}
 		>
-			{#if repairPending}<p class="mb-2">
-					{#if operation.reset_data}
-						The branch move stopped partway. Installation data may already have been cleared. Keep
-						your downloaded backup. Run Repair to finish preparing the selected branch; Repair will
-						not restore the downloaded backup automatically.
-					{:else}
-						The operation stopped partway. Your data is retained, and recovery snapshots are kept.
-						Run Repair to finish safely; it never resets records.
+			<Notice tone={view.tone === 'error' ? 'error' : 'info'} title={view.title}>
+				<div class="space-y-2">
+					{#if view.actionError && view.actionError !== view.reason}
+						<p class="font-medium break-words text-foreground">{view.actionError}</p>
 					{/if}
-				</p>{/if}
-			{operation.step}{#if operation.error && operation.error !== operation.step}<p class="mt-2">
-					{operation.error}
-				</p>{/if}
-			{#if operation.warning}<p class="mt-2">{operation.warning}</p>{/if}
-			{#if operation.logs}<p class="mt-2 text-sm break-all">Log: {operation.logs}</p>{/if}
-			{#if operation.status === 'complete' && operation.operation === 'uninstall'}<p class="mt-2">
-					The UI is stopped. {operation.retained_paths?.length
-						? 'Your data and backups are retained for reinstall.'
-						: 'The confirmed owned data was removed.'}
-				</p>{/if}
-		</Notice>
-	{/if}
-	{#if data.updateCheck?.target}
-		{@const target = data.updateCheck.target}
-		{@const trackedRef = target.ref || 'main'}
-		{@const isAheadOfTracked = target.kind === 'development' && target.direction === 'behind'}
-		{@const isDivergedFromTracked =
-			target.kind === 'development' && target.direction === 'diverged'}
-		{@const installedCommitKnown = /^[a-f0-9]{40}$/.test(data.updateCheck.installed?.commit || '')}
-		{@const visibleNotes = uiTargetNotes(target)}
-		<p class="text-sm">
-			{#if target.available === true}
-				{target.kind === 'release' ? 'Release available' : `Latest ${trackedRef} available`}:
-				{data.applicationVersion} →
-				<a class="link" href={target.url} target="_blank" rel="noreferrer">{targetLabel(target)}</a>
-			{:else if target.available === null}
-				Cannot compare this build with {trackedRef}:
-				<a class="link" href={target.url} target="_blank" rel="noreferrer">{targetLabel(target)}</a>
-			{:else if target.held_back}
-				Latest release:
-				<a class="link" href={target.url} target="_blank" rel="noreferrer"
-					>{target.release || target.commit?.slice(0, 12)}</a
-				>
-			{:else if isAheadOfTracked}
-				This build is ahead of {trackedRef}:
-				<a class="link" href={target.url} target="_blank" rel="noreferrer">{targetLabel(target)}</a>
-			{:else if isDivergedFromTracked}
-				This build has diverged from {trackedRef}:
-				<a class="link" href={target.url} target="_blank" rel="noreferrer">{targetLabel(target)}</a>
-			{:else}
-				{target.kind === 'development'
-					? `You’re up to date on ${trackedRef}`
-					: 'You’re up to date'}:
-				<a class="link" href={target.url} target="_blank" rel="noreferrer"
-					>{target.release || targetLabel(target)}</a
-				>
-			{/if}
-		</p>
-		{#if target.available === null}<p class="text-sm text-muted-foreground">
-				{#if installedCommitKnown}
-					Saturday cannot find the installed commit on GitHub, or the two builds share no history.
-					Use Advanced to move with a downloaded backup.
-				{:else}
-					The installed commit is unknown. Repair its build identity or use Advanced to move with a
-					downloaded backup.
-				{/if}
-			</p>{:else if isAheadOfTracked}<p class="text-sm text-muted-foreground">
-				This installation is ahead of {trackedRef} and is not updated because that would move it backwards.
-				Use Advanced to move with a downloaded backup.
-			</p>{:else if isDivergedFromTracked}<p class="text-sm text-muted-foreground">
-				This installation has diverged from {trackedRef} and is not updated because Saturday will not
-				guess which build is newer. Use Advanced to move with a downloaded backup.
-			</p>{/if}
-		{#if target.available === true && target.compare_url}<p class="text-sm">
-				<a class="link" href={target.compare_url} target="_blank" rel="noreferrer"
-					>See changes since your build</a
-				>
-			</p>{/if}
-		{#if data.updateCheck.checked_at}<p class="text-sm text-muted-foreground">
-				Last checked {formatDateTime(data.updateCheck.checked_at)}
-			</p>{/if}
-		{#if target.available === true && data.updateCheckExpired}<Notice title="Check expired"
-				>This check is more than 15 minutes old. Check again before updating.</Notice
-			>{:else if target.available === true && data.assistantConnected}<Notice
-				title={data.assistantNotice?.title || 'Assistant connected'}
-				>{data.assistantNotice?.message ||
-					'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday before the update finishes building. Saturday waits up to two minutes, then stops without changing anything.'}</Notice
-			>{/if}
-		{#if data.updateCheck.local?.dirty}<Notice title="Local changes retained"
-				>Local source changes block updating. Commit or preserve them before checking again.</Notice
-			>{/if}
-		{#if data.updateCheck.local?.unknown}<Notice title="Source identity unknown"
-				>The original source fingerprint is unknown. Review the selected snapshot; your current code
-				will be retained in recovery.</Notice
-			>{/if}
-		{#if target.held_back}<Notice title="Staying on this build">{target.held_back}</Notice>{/if}
-		{#if visibleNotes && !target.held_back}<details
-				class="disclosure"
-				open={(target.kind === 'release' && target.available === true) ||
-					isAheadOfTracked ||
-					isDivergedFromTracked}
-			>
-				<summary>{target.kind === 'release' ? 'What’s new' : 'Update notes'}</summary>
-				<div class="disclosure-body gap-2 text-sm">
-					{#each parseReleaseNotes(visibleNotes) as block, index (index)}
-						{#if block.type === 'heading'}
-							{#if block.level < 3}<h3 class="pt-1 font-semibold">
-									{@render inlines(block.inlines)}
-								</h3>
-							{:else}<h4 class="font-medium">{@render inlines(block.inlines)}</h4>{/if}
-						{:else if block.type === 'list'}
-							<ul class="list-disc space-y-1 pl-5">
-								{#each block.items as item, itemIndex (itemIndex)}
-									<li>{@render inlines(item)}</li>
-								{/each}
-							</ul>
-						{:else}<p>{@render inlines(block.inlines)}</p>{/if}
-					{/each}
+					<p class="break-words">{view.reason}</p>
+					{#if view.connectionLost}
+						<p class="text-sm">
+							Connection lost while checking status. Last confirmed step: {view.lastConfirmedStep ||
+								view.step ||
+								view.reason}
+						</p>
+					{/if}
+					{#if target && ['available', 'up_to_date', 'blocked', 'ready', 'restart_failed', 'updating', 'restarting'].includes(view.state)}
+						<p class="text-sm break-words">
+							Target:
+							{#if target.url}
+								<a class="link break-all" href={target.url} target="_blank" rel="noreferrer"
+									>{target.display || target.version || target.id || 'unknown'}</a
+								>
+							{:else}
+								<span class="break-all"
+									>{target.display || target.version || target.id || 'unknown'}</span
+								>
+							{/if}
+							{#if target.compareUrl && view.state === 'available'}
+								·
+								<a class="link" href={target.compareUrl} target="_blank" rel="noreferrer"
+									>See changes since your build</a
+								>
+							{/if}
+						</p>
+					{/if}
+					{#if view.assistantWarning && view.state === 'available'}
+						<p class="text-sm break-words">
+							<strong class="font-medium text-foreground">{view.assistantWarning.title}:</strong>
+							{view.assistantWarning.message}
+						</p>
+					{/if}
+					{#if view.check?.localUnknown && view.state === 'available'}
+						<p class="text-sm">
+							The original source fingerprint is unknown. Review the selected snapshot; your current
+							code will be retained in recovery.
+						</p>
+					{/if}
+					{#if view.operation?.warning}
+						<p class="text-sm break-words">{view.operation.warning}</p>
+					{/if}
+					{#if view.operation?.logs && ['failed', 'restart_failed', 'recovery_required', 'updating', 'restarting'].includes(view.state)}
+						<p class="text-sm break-all">Log: {view.operation.logs}</p>
+					{/if}
+					{#if view.check?.checkedAt && !['checking', 'updating', 'restarting', 'recovery_required', 'restart_failed'].includes(view.state)}
+						<p class="text-sm">Last checked {formatDateTime(view.check.checkedAt)}</p>
+					{/if}
 				</div>
-			</details>{/if}
-	{/if}
-	{#if data.server.controlsAvailable}
-		<div class="flex flex-wrap gap-2">
-			<form
-				method="POST"
-				action="?/checkUpdates"
-				use:enhance={withPending(() => async ({ update }) => {
-					// Fresh server data replaces any earlier live progress notice.
-					installationProgress = null;
-					await update();
-					await tick();
-					focusFirstError();
-				})}
-			>
-				<Button type="submit" variant="outline" disabled={!data.server.controlsAvailable}
-					>Check for updates</Button
+			</Notice>
+			{#if visibleNotes && !target?.heldBack && ['available', 'up_to_date', 'blocked'].includes(view.state)}
+				<details
+					class="disclosure"
+					open={(target?.kind === 'release' && view.state === 'available') ||
+						view.outcome === 'installed_ahead' ||
+						view.outcome === 'diverged'}
 				>
-			</form>
-			{#if data.updateCheck?.target?.available === true && !data.updateCheck.local?.dirty && !data.updateCheckExpired && !repairPending}<Button
-					variant="outline"
-					disabled={!data.server.controlsAvailable}
+					<summary>{target?.kind === 'release' ? 'What’s new' : 'Update notes'}</summary>
+					<div class="disclosure-body gap-2 text-sm">
+						{#each parseReleaseNotes(visibleNotes) as block, index (index)}
+							{#if block.type === 'heading'}
+								{#if block.level < 3}<h3 class="pt-1 font-semibold">
+										{@render inlines(block.inlines)}
+									</h3>
+								{:else}<h4 class="font-medium">{@render inlines(block.inlines)}</h4>{/if}
+							{:else if block.type === 'list'}
+								<ul class="list-disc space-y-1 pl-5">
+									{#each block.items as item, itemIndex (itemIndex)}
+										<li>{@render inlines(item)}</li>
+									{/each}
+								</ul>
+							{:else}<p>{@render inlines(block.inlines)}</p>{/if}
+						{/each}
+					</div>
+				</details>
+			{/if}
+		</div>
+		<div class="flex flex-wrap items-center gap-2">
+			{#if view.state === 'checking'}
+				<Button type="button" variant="outline" disabled>Checking…</Button>
+			{:else if view.state === 'updating' || view.state === 'restarting'}
+				{#if view.connectionLost}
+					<Button
+						type="button"
+						variant="outline"
+						class="updates-js-only"
+						disabled={statusCheckPending}
+						onclick={() => void checkStatusAgain()}
+					>
+						{statusCheckPending ? 'Checking status…' : 'Check status again'}
+					</Button>
+				{/if}
+				<noscript>
+					<Button href="/settings#updates" variant="outline">Check status again</Button>
+				</noscript>
+			{:else if view.state === 'recovery_required'}
+				{#if view.liveSetupActive}
+					<Button
+						type="button"
+						variant="outline"
+						class="updates-js-only"
+						disabled={statusCheckPending}
+						onclick={() => void checkStatusAgain()}
+					>
+						{statusCheckPending ? 'Checking status…' : 'Check status again'}
+					</Button>
+					<noscript>
+						<Button href="/settings#updates" variant="outline">Check status again</Button>
+					</noscript>
+				{:else}
+					<form
+						method="POST"
+						action="?/installationOperation"
+						use:enhance={withPending(() => async ({ result }) => {
+							installationProgress = null;
+							recoveredOperation = null;
+							liveView = null;
+							await applyAction(result);
+							await tick();
+							focusFirstError();
+						})}
+					>
+						<input type="hidden" name="operation" value="repair" />
+						<Button type="submit" variant="default">Repair now</Button>
+					</form>
+				{/if}
+			{:else if view.state === 'restart_failed'}
+				<form
+					method="POST"
+					action="?/retryUpdateStart"
+					use:enhance={withPending(() => async ({ result }) => {
+						installationProgress = null;
+						recoveredOperation = null;
+						liveView = null;
+						if (result.type === 'error') {
+							await checkStatusAgain();
+							return;
+						}
+						await applyAction(result);
+						await tick();
+						focusFirstError();
+					})}
+				>
+					<input type="hidden" name="operation_id" value={view.operation?.id || ''} />
+					<Button type="submit" variant="default">Retry start</Button>
+				</form>
+				<form
+					method="POST"
+					action="?/checkUpdates"
+					use:enhance={withPending(() => {
+						checkingUpdates = true;
+						liveView = null;
+						installationProgress = null;
+						recoveredOperation = null;
+						dismissFormError = true;
+						return async ({ update }) => {
+							checkingUpdates = false;
+							await update();
+							await tick();
+							focusFirstError();
+						};
+					})}
+				>
+					<Button type="submit" variant="outline">Check for updates</Button>
+				</form>
+			{:else if view.state === 'available'}
+				<Button
+					bind:ref={updateButtonRef}
+					type="button"
+					variant="default"
+					class="updates-js-only"
 					onclick={() => (updateDialog = true)}>Update Saturday</Button
-				>{/if}
+				>
+				<form
+					method="POST"
+					action="?/checkUpdates"
+					use:enhance={withPending(() => {
+						checkingUpdates = true;
+						liveView = null;
+						installationProgress = null;
+						recoveredOperation = null;
+						dismissFormError = true;
+						return async ({ update }) => {
+							checkingUpdates = false;
+							await update();
+							await tick();
+							focusFirstError();
+						};
+					})}
+				>
+					<Button type="submit" variant="outline">Check for updates</Button>
+				</form>
+				<form
+					method="POST"
+					action="?/installationOperation"
+					use:enhance={withPending(() => async ({ result }) => {
+						installationProgress = null;
+						recoveredOperation = null;
+						liveView = null;
+						await applyAction(result);
+						await tick();
+						focusFirstError();
+					})}
+				>
+					<input type="hidden" name="operation" value="repair" />
+					<Button type="submit" variant="outline">Repair installation</Button>
+				</form>
+			{:else if view.state === 'blocked' && view.blockedReason === 'lan_restart_required'}
+				<Button href="#server" variant="default">Go to Server settings</Button>
+				<form
+					method="POST"
+					action="?/checkUpdates"
+					use:enhance={withPending(() => {
+						checkingUpdates = true;
+						liveView = null;
+						installationProgress = null;
+						recoveredOperation = null;
+						dismissFormError = true;
+						return async ({ update }) => {
+							checkingUpdates = false;
+							await update();
+							await tick();
+							focusFirstError();
+						};
+					})}
+				>
+					<Button type="submit" variant="outline">Check again</Button>
+				</form>
+			{:else}
+				{#if view.action?.kind === 'check'}
+					<form
+						method="POST"
+						action="?/checkUpdates"
+						use:enhance={withPending(() => {
+							checkingUpdates = true;
+							liveView = null;
+							installationProgress = null;
+							recoveredOperation = null;
+							dismissFormError = true;
+							return async ({ update }) => {
+								checkingUpdates = false;
+								await update();
+								await tick();
+								focusFirstError();
+							};
+						})}
+					>
+						<Button type="submit" variant="outline"
+							>{view.action.label || 'Check for updates'}</Button
+						>
+					</form>
+				{/if}
+				{#if !(view.operation?.operation === 'uninstall' && view.operation?.status === 'complete')}
+					<form
+						method="POST"
+						action="?/installationOperation"
+						use:enhance={withPending(() => async ({ result }) => {
+							installationProgress = null;
+							recoveredOperation = null;
+							liveView = null;
+							await applyAction(result);
+							await tick();
+							focusFirstError();
+						})}
+					>
+						<input type="hidden" name="operation" value="repair" />
+						<Button type="submit" variant="outline">Repair installation</Button>
+					</form>
+				{/if}
+			{/if}
+		</div>
+		{#if view.state === 'available'}
 			<form
+				id="update-saturday"
 				method="POST"
-				action="?/installationOperation"
+				action="?/startUpdate"
 				use:enhance={withPending(() => async ({ result }) => {
+					updateDialog = false;
+					if (result.type === 'error') {
+						await checkStatusAgain();
+						return;
+					}
 					installationProgress = null;
+					recoveredOperation = null;
+					liveView = null;
 					await applyAction(result);
 					await tick();
 					focusFirstError();
 				})}
 			>
-				<input type="hidden" name="operation" value="repair" /><Button
-					type="submit"
-					variant={repairPending ? 'default' : 'outline'}
-					disabled={!data.server.controlsAvailable}
-					>{repairPending ? 'Repair now' : 'Repair installation'}</Button
-				>
+				<input type="hidden" name="check_id" value={view.action?.checkId || view.check?.id || ''} />
+				<input type="hidden" name="server_generation" value={view.serverGeneration || ''} />
+				<input type="hidden" name="confirm" value="true" />
+				<input type="hidden" name="wait_for_disconnect" value="true" />
+				<noscript>
+					<div class="mt-3 space-y-3 rounded-[var(--r-group)] border border-border p-4">
+						<p class="text-sm font-medium">
+							Install {target?.display || target?.version || target?.id || 'the checked build'}?
+						</p>
+						<p class="text-sm text-muted-foreground">
+							Staging and verified recovery backups run before replacing the app. Quit your
+							assistant app or disconnect Saturday; Saturday waits up to two minutes after building.
+							Data will be preserved.
+						</p>
+						<div class="form-actions">
+							<Button type="submit" variant="default">Update Saturday</Button>
+						</div>
+					</div>
+				</noscript>
 			</form>
-		</div>
-	{:else}<p class="text-sm text-muted-foreground">
+			<ConfirmDialog
+				bind:open={updateDialog}
+				title="Update Saturday?"
+				description={`Install ${target?.display || target?.version || target?.id || 'the checked build'} after staging and verified recovery backups. Quit your assistant app or disconnect Saturday; Saturday waits up to two minutes after building. Data will be preserved.`}
+				confirmLabel="Update Saturday"
+				formId="update-saturday"
+				returnFocus={() => updateButtonRef?.focus()}
+			/>
+		{/if}
+	{:else}
+		{#if form?.installationError && !dismissFormError}
+			<Notice tone="error" title="Installation operation failed">{form.installationError}</Notice>
+		{/if}
+		<p class="text-sm text-muted-foreground">
 			Check for and install updates from the Saturday shortcut on the server computer.
-		</p>{/if}
-	<form
-		id="update-saturday"
-		method="POST"
-		action="?/installationOperation"
-		use:enhance={withPending(() => async ({ result }) => {
-			updateDialog = false;
-			installationProgress = null;
-			await applyAction(result);
-			await tick();
-			focusFirstError();
-		})}
-	>
-		<input type="hidden" name="operation" value="update" /><input
-			type="hidden"
-			name="check_id"
-			value={data.updateCheck?.id || ''}
-		/><input type="hidden" name="confirm" value="true" /><input
-			type="hidden"
-			name="wait_for_disconnect"
-			value="true"
-		/>
-	</form>
-	<ConfirmDialog
-		bind:open={updateDialog}
-		title="Update Saturday?"
-		description={`Install ${targetLabel(data.updateCheck?.target) || 'the checked build'} after staging and verified recovery backups. Quit your assistant app or disconnect Saturday; Saturday waits up to two minutes after building. Data will be preserved.`}
-		confirmLabel="Update Saturday"
-		formId="update-saturday"
-	/>
+		</p>
+	{/if}
 	{#if data.installation.mode === 'managed'}
 		<details
 			class="disclosure disclosure-quiet"
@@ -902,6 +1380,8 @@
 										switchDialog = false;
 										switchConfirmText = '';
 										installationProgress = null;
+										recoveredOperation = null;
+										liveView = null;
 										if (result.type === 'success') {
 											exportTouched = true;
 											switchExport = null;

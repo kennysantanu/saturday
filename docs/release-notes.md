@@ -1,5 +1,16 @@
 # Saturday release notes
 
+## Saturday 0.1.8 (development)
+
+Database schema 1 and file manifest 1 are unchanged.
+
+### Updates and local restart verification
+
+- **Settings → Updates** now renders one server-derived status region on authorized loopback with a clear state, specific reason, and one applicable next action across idle, checking, available, up to date, blocked, updating by step, restarting and verifying, ready, failed, restart failed, and recovery required. Active operations and unresolved recovery take precedence, originating checks are consumed on completion, stale or out-of-order status responses are discarded by operation ID, revision, and request sequence, and connection loss preserves the last confirmed step with **Check status again**. Installed and target versions and short commits appear where known, equal-version tracked-branch updates read **Newer _branch_ build available** only when ancestry proves it, and unknown, diverged, installed-ahead, and held-release outcomes remain distinct. Native confirmation and refresh work without JavaScript, and remote browsers exclude the serialized update view.
+- Checked updates record one durable v1 operation receipt with check ID, revision, previous and target builds, original endpoint (`port`, LAN mode, generation), publication outcome, and readiness evidence. Repeat confirmations match the exact running ordinary update, competing targets are refused, and saved/effective LAN mismatches are surfaced before an update restart could change network access. Candidates must advertise `saturday.strict_port_api: 1` at both check and staging.
+- Publication and startup readiness are tracked separately. If the first rename fails and the original installation is proved intact, the unused journal is cleared and the unchanged build's restart is verified on its original endpoint; otherwise the journal and backups are retained for host Repair, which waits if live storage setup is still running. Committed updates whose restart fails end in `restart_failed`, naming the installed build and offering host-only **Retry start** (`retry-start` in the CLI) to start and verify without re-staging.
+- Update restarts hold `start.lock` across stop and restart, bind strictly to the original port and LAN mode at both launch points without falling back or touching unrelated listeners, verify installation identity, new generation, LAN mode, endpoint, build ID/commit, and healthy storage over loopback `/health`, and retry a transient failure at most once within 60 seconds after waiting for the owned web child, supervisor, and `controller.lock` to clear. Ordinary starts and restarts retain port fallback.
+
 ## Saturday 0.1.5
 
 Database schema 1 and file manifest 1 are unchanged.

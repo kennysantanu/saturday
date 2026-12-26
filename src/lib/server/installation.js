@@ -2,7 +2,7 @@ export const installationApiVersion = 1;
 export const BRANCH_REFS = Object.freeze(['main', 'dev']);
 
 // Installation identity and paths shared by scripts, web, CLI and MCP. No store initialization on read.
-import { existsSync, readFileSync, lstatSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, lstatSync, statSync, readdirSync } from 'node:fs';
 import {
 	resolve,
 	dirname,
@@ -369,6 +369,75 @@ export async function atomicJson(path, value) {
 	} catch (error) {
 		await fs.rm(temp, { force: true });
 		throw error;
+	}
+}
+
+export function inspectDirectoryLock(lock, { now = Date.now(), staleEmptyMs = 30000 } = {}) {
+	if (!lock || !existsSync(lock))
+		return {
+			present: false,
+			clear: true,
+			livePids: [],
+			deadPids: [],
+			unrecognized: false,
+			freshEmpty: false
+		};
+	try {
+		const stat = lstatSync(lock);
+		if (stat.isSymbolicLink() || !stat.isDirectory()) {
+			return {
+				present: true,
+				clear: false,
+				livePids: [],
+				deadPids: [],
+				unrecognized: true,
+				freshEmpty: false
+			};
+		}
+		const names = readdirSync(lock);
+		const livePids = [];
+		const deadPids = [];
+		let unrecognized = false;
+		for (const name of names) {
+			const match = /^(\d+)-[a-f0-9-]+\.owner$/.exec(name);
+			if (!match) {
+				unrecognized = true;
+				continue;
+			}
+			const pid = Number(match[1]);
+			if (!Number.isSafeInteger(pid) || pid < 1) {
+				unrecognized = true;
+				continue;
+			}
+			try {
+				process.kill(pid, 0);
+				livePids.push(pid);
+			} catch (e) {
+				if (e.code === 'ESRCH') deadPids.push(pid);
+				else livePids.push(pid);
+			}
+		}
+		const freshEmpty = names.length === 0 && now - stat.mtimeMs <= staleEmptyMs;
+		const clear = !unrecognized && livePids.length === 0 && !freshEmpty;
+		return { present: true, clear, livePids, deadPids, unrecognized, freshEmpty };
+	} catch (e) {
+		if (e.code === 'ENOENT')
+			return {
+				present: false,
+				clear: true,
+				livePids: [],
+				deadPids: [],
+				unrecognized: false,
+				freshEmpty: false
+			};
+		return {
+			present: true,
+			clear: false,
+			livePids: [],
+			deadPids: [],
+			unrecognized: true,
+			freshEmpty: false
+		};
 	}
 }
 
