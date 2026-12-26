@@ -947,6 +947,513 @@ export async function refreshLoginStartup(previous, next, enabled) {
 	// The updated file is loaded at the next sign-in. Do not run a login job now or revive a stopped UI.
 }
 
+export const MANAGED_MCP_ENTRY_FILENAME = 'mcp-entry.mjs';
+export const DEFAULT_MCP_STARTUP_TIMEOUT_MS = 25000;
+
+export function managedMcpEntryMarker(installationId) {
+	return `Saturday managed MCP entry — installation ${installationId}`;
+}
+
+export function managedMcpEntryPath(value) {
+	if (value?.mode !== 'managed' || !value?.descriptor_path) return null;
+	return join(dirname(value.descriptor_path), MANAGED_MCP_ENTRY_FILENAME);
+}
+
+// One-shot managed MCP launcher beside installation.json: waits independently of app/ during
+// maintenance or rename, takes startup admission, rereads build identity, and loads the current
+// bundle in-process. Exported `launchManagedMcp` allows a later persistent launcher to wrap it.
+export function managedMcpEntrySource(installationId) {
+	const marker = managedMcpEntryMarker(installationId);
+	return `#!/usr/bin/env node
+// ${marker}
+// One-shot managed MCP entry: waits independently of app/ during maintenance or rename,
+// takes startup admission, rereads build identity, and runs the current bundle in-process.
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	rmdirSync,
+	statSync,
+	unlinkSync,
+	writeFileSync
+} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const DEFAULT_TIMEOUT_MS = ${DEFAULT_MCP_STARTUP_TIMEOUT_MS};
+const EXPECTED_INSTALLATION_ID = ${JSON.stringify(installationId)};
+const POLL_MS = 100;
+
+const delay = (ms) => new Promise((res) => setTimeout(res, ms));
+
+function isAlive(pid) {
+	if (!Number.isSafeInteger(pid) || pid < 1) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return err.code === 'EPERM';
+	}
+}
+
+function resolveStartupBudgetMs(explicitTimeoutMs) {
+	if (Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) return explicitTimeoutMs;
+	const envRaw = process.env.SATURDAY_MCP_STARTUP_TIMEOUT_MS;
+	if (envRaw !== undefined && envRaw !== '') {
+		const parsed = Number(envRaw);
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	return DEFAULT_TIMEOUT_MS;
+}
+
+function readRegularJson(path) {
+	let stat;
+	try {
+		stat = lstatSync(path);
+	} catch (err) {
+		if (err.code === 'ENOENT') return null;
+		throw err;
+	}
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		throw new Error(\`Unsafe state file: \${path}\`);
+	}
+	try {
+		return JSON.parse(readFileSync(path, 'utf8'));
+	} catch (err) {
+		if (err.code === 'ENOENT') return null;
+		throw err;
+	}
+}
+
+function tryCleanupDeadNonPersistentMaintenance(stateRoot, expectedToken) {
+	const lockDir = join(stateRoot, 'maintenance.lock');
+	const maintPath = join(stateRoot, 'maintenance.json');
+	let ownerFile = null;
+	try {
+		mkdirSync(lockDir, { mode: 0o700 });
+		ownerFile = join(lockDir, \`\${process.pid}-\${randomUUID()}.owner\`);
+		writeFileSync(ownerFile, '', { flag: 'wx', mode: 0o600 });
+	} catch (err) {
+		if (err.code === 'EEXIST' || err.code === 'ENOENT') return;
+		throw err;
+	}
+	try {
+		const current = readRegularJson(maintPath);
+		if (!current) return;
+		if (!current.persistent && !isAlive(current.pid) && current.token === expectedToken) {
+			try {
+				unlinkSync(maintPath);
+			} catch (err) {
+				if (err.code !== 'ENOENT') throw err;
+			}
+			if (
+				typeof current.operation_id === 'string' &&
+				/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(current.operation_id)
+			) {
+				try {
+					const drainRoot = join(stateRoot, 'drain');
+					if (existsSync(drainRoot)) {
+						const drainStat = lstatSync(drainRoot);
+						if (!drainStat.isSymbolicLink() && drainStat.isDirectory()) {
+							const opDir = join(drainRoot, current.operation_id);
+							if (existsSync(opDir)) {
+								const opStat = lstatSync(opDir);
+								if (!opStat.isSymbolicLink() && opStat.isDirectory()) {
+									rmSync(opDir, { recursive: true, force: true });
+								}
+							}
+						}
+					}
+				} catch {
+					// Best-effort cleanup of abandoned drain acknowledgments.
+				}
+			}
+		}
+	} finally {
+		try {
+			if (ownerFile) unlinkSync(ownerFile);
+		} catch {
+			// Ignore ENOENT during lock release.
+		}
+		try {
+			rmdirSync(lockDir);
+		} catch {
+			// Ignore ENOENT/ENOTEMPTY during lock release.
+		}
+	}
+}
+
+function inspectMaintenanceState(dataRoot) {
+	const stateRoot = join(dataRoot, 'server.state');
+	const maintPath = join(stateRoot, 'maintenance.json');
+	const record = readRegularJson(maintPath);
+	if (!record) return { state: 'clear' };
+	if (isAlive(record.pid)) return { state: 'active', record };
+	if (record.persistent) return { state: 'interrupted_persistent', record };
+	tryCleanupDeadNonPersistentMaintenance(stateRoot, record.token);
+	const after = readRegularJson(maintPath);
+	if (!after) return { state: 'clear' };
+	if (isAlive(after.pid)) return { state: 'active', record: after };
+	if (after.persistent) return { state: 'interrupted_persistent', record: after };
+	return { state: 'clear' };
+}
+
+function readDescriptor(descriptorPath) {
+	const parsed = readRegularJson(descriptorPath);
+	if (!parsed) return null;
+	if (
+		parsed.format !== 'saturday.installation' ||
+		parsed.version !== 1 ||
+		typeof parsed.code_root !== 'string' ||
+		typeof parsed.data_root !== 'string'
+	) {
+		throw new Error('Installation descriptor is invalid. Run Repair in Saturday Settings.');
+	}
+	if (EXPECTED_INSTALLATION_ID && parsed.installation_id !== EXPECTED_INSTALLATION_ID) {
+		throw new Error('Installation descriptor does not match this managed MCP entry.');
+	}
+	return parsed;
+}
+
+function acquireStartupAdmission(dataRoot) {
+	const stateRoot = join(dataRoot, 'server.state');
+	const activitiesDir = join(stateRoot, 'activities');
+	mkdirSync(activitiesDir, { recursive: true, mode: 0o700 });
+	const markerPath = join(activitiesDir, \`\${process.pid}-\${randomUUID()}.json\`);
+	writeFileSync(markerPath, '', { flag: 'wx', mode: 0o600 });
+	let released = false;
+	const release = () => {
+		if (released) return;
+		released = true;
+		try {
+			unlinkSync(markerPath);
+		} catch (err) {
+			if (err.code !== 'ENOENT') throw err;
+		}
+	};
+	return { markerPath, release };
+}
+
+function applyInstallationEnv(config, descriptorPath) {
+	process.env.SATURDAY_INSTALLATION_PATH = descriptorPath;
+	process.env.SATURDAY_PROJECT_ROOT = config.code_root;
+	process.env.SATURDAY_DB_PATH = config.database;
+	process.env.SATURDAY_FILES_PATH = config.files;
+	process.env.SATURDAY_EXTENSION_STATE_PATH = config.extension_state;
+	process.env.SATURDAY_EXTENSIONS_PATH = config.extension_code;
+	if (config.pdf_cache) process.env.PUPPETEER_CACHE_DIR = config.pdf_cache;
+}
+
+export async function launchManagedMcp(options = {}) {
+	const startedAt = Date.now();
+	const timeoutMs = resolveStartupBudgetMs(options.timeoutMs);
+	const deadline = Number.isFinite(options.deadline) ? options.deadline : startedAt + timeoutMs;
+	const entryDir = dirname(fileURLToPath(import.meta.url));
+	const descriptorPath = resolve(
+		options.descriptorPath ||
+			process.env.SATURDAY_INSTALLATION_PATH ||
+			join(entryDir, 'installation.json')
+	);
+	const writeStderr = options.writeStderr || ((msg) => process.stderr.write(msg));
+
+	let attempt = 0;
+	let loadedMod = null;
+	let loadedStamp = null;
+
+	const failWith = (message, code) => {
+		writeStderr(message.endsWith('\\n') ? message : message + '\\n');
+		const err = new Error(message);
+		err.code = code;
+		err.reported = true;
+		throw err;
+	};
+
+	const withBudget = (promise, onLateResolve = null) => {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) {
+			if (onLateResolve) Promise.resolve(promise).then(onLateResolve, () => {});
+			else Promise.resolve(promise).catch(() => {});
+			const err = new Error('Startup budget exceeded.');
+			err.code = 'STARTUP_TIMEOUT';
+			return Promise.reject(err);
+		}
+		let timedOut = false;
+		let timer;
+		const tracked = Promise.resolve(promise).then(
+			(value) => {
+				if (timedOut && onLateResolve) {
+					void Promise.resolve(onLateResolve(value)).catch(() => {});
+				}
+				return value;
+			},
+			(err) => {
+				if (!timedOut) throw err;
+			}
+		);
+		return Promise.race([
+			tracked,
+			new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					timedOut = true;
+					const err = new Error('Startup budget exceeded.');
+					err.code = 'STARTUP_TIMEOUT';
+					reject(err);
+				}, remaining);
+				timer.unref?.();
+			})
+		]).finally(() => clearTimeout(timer));
+	};
+
+	const isTransientReadError = (err) =>
+		err instanceof SyntaxError ||
+		err?.code === 'ENOENT' ||
+		err?.code === 'EBUSY' ||
+		err?.code === 'EPERM';
+
+	const sleepBounded = async () => {
+		const remaining = deadline - Date.now();
+		if (remaining <= 0) return false;
+		await delay(Math.min(POLL_MS, remaining));
+		return Date.now() < deadline;
+	};
+
+	while (Date.now() < deadline) {
+		attempt += 1;
+		let config;
+		try {
+			config = readDescriptor(descriptorPath);
+		} catch {
+			if (Date.now() >= deadline) break;
+			if (!(await sleepBounded())) break;
+			continue;
+		}
+		if (!config) {
+			if (!(await sleepBounded())) break;
+			continue;
+		}
+		if (config.uninstalled === true) {
+			failWith(
+				'Saturday is uninstalled. Reinstall or repair Saturday before reconnecting your assistant.',
+				'UNINSTALLED'
+			);
+		}
+
+		// 1. Wait while maintenance fence is active (without opening storage or registering a lease).
+		let maint;
+		try {
+			maint = inspectMaintenanceState(config.data_root);
+		} catch (err) {
+			if (isTransientReadError(err) && Date.now() < deadline) {
+				if (!(await sleepBounded())) break;
+				continue;
+			}
+			throw err;
+		}
+		if (maint.state === 'interrupted_persistent') {
+			failWith(
+				'Saturday update or maintenance was interrupted and requires repair. Open Saturday Settings or run the host repair command, then use Reconnect Saturday.',
+				'INTERRUPTED_MAINTENANCE'
+			);
+		}
+		if (maint.state === 'active') {
+			if (!(await sleepBounded())) break;
+			continue;
+		}
+
+		const bundlePath = join(config.code_root, 'build', 'mcp', 'index.js');
+		if (!existsSync(bundlePath)) {
+			if (!(await sleepBounded())) break;
+			continue;
+		}
+
+		// 2. Take startup admission BEFORE loading the bundle, then recheck fence and reread identity.
+		let admission = null;
+		try {
+			admission = acquireStartupAdmission(config.data_root);
+			const recheckMaint = inspectMaintenanceState(config.data_root);
+			if (recheckMaint.state === 'interrupted_persistent') {
+				admission.release();
+				admission = null;
+				failWith(
+					'Saturday update or maintenance was interrupted and requires repair. Open Saturday Settings or run the host repair command, then use Reconnect Saturday.',
+					'INTERRUPTED_MAINTENANCE'
+				);
+			}
+			if (recheckMaint.state === 'active') {
+				admission.release();
+				admission = null;
+				if (!(await sleepBounded())) break;
+				continue;
+			}
+
+			const freshConfig = readDescriptor(descriptorPath);
+			if (!freshConfig) {
+				admission.release();
+				admission = null;
+				if (!(await sleepBounded())) break;
+				continue;
+			}
+			if (freshConfig.uninstalled === true) {
+				admission.release();
+				admission = null;
+				failWith(
+					'Saturday is uninstalled. Reinstall or repair Saturday before reconnecting your assistant.',
+					'UNINSTALLED'
+				);
+			}
+			const freshBundlePath = join(freshConfig.code_root, 'build', 'mcp', 'index.js');
+			let bundleStat;
+			try {
+				bundleStat = statSync(freshBundlePath);
+			} catch {
+				admission.release();
+				admission = null;
+				if (!(await sleepBounded())) break;
+				continue;
+			}
+
+			applyInstallationEnv(freshConfig, descriptorPath);
+			const stamp = \`\${freshBundlePath}:\${bundleStat.ino}:\${bundleStat.mtimeMs}:\${freshConfig.build?.id ?? ''}\`;
+			if (!loadedMod || loadedStamp !== stamp) {
+				const href = pathToFileURL(freshBundlePath).href;
+				const importUrl = loadedMod ? \`\${href}?reload=\${attempt}-\${Date.now()}\` : href;
+				loadedMod = await withBudget(import(importUrl));
+				loadedStamp = stamp;
+			}
+			if (typeof loadedMod?.startMcpServer !== 'function') {
+				admission.release();
+				admission = null;
+				failWith(
+					'Installed Saturday MCP bundle does not export startMcpServer(). Run Repair installation, then use Reconnect Saturday.',
+					'UNSUPPORTED_BUNDLE'
+				);
+			}
+
+			if (Date.now() >= deadline) {
+				admission.release();
+				admission = null;
+				break;
+			}
+
+			// Hand off startup admission to startMcpServer; it releases admission only after
+			// lease registration succeeds or throws a retryable error on a registration race.
+			const handedOff = admission;
+			admission = null;
+			try {
+				return await withBudget(
+					loadedMod.startMcpServer({
+						startupAdmission: handedOff,
+						startupDeadline: deadline,
+						expectedBuild: freshConfig.build ?? null,
+						...(options.stdin ? { stdin: options.stdin } : {}),
+						...(options.stdout ? { stdout: options.stdout } : {}),
+						...(options.exitProcess !== undefined ? { exitProcess: options.exitProcess } : {})
+					}),
+					(late) => late?.close?.().catch(() => {})
+				);
+			} catch (err) {
+				handedOff.release();
+				if (err?.code === 'INTERRUPTED_MAINTENANCE') {
+					failWith(err.message, 'INTERRUPTED_MAINTENANCE');
+				}
+				if (err?.code === 'STARTUP_TIMEOUT') {
+					break;
+				}
+				if (
+					err?.code === 'BUSY' ||
+					err?.code === 'MAINTENANCE_ACTIVE' ||
+					err?.code === 'STALE_BUILD'
+				) {
+					if (err?.code === 'STALE_BUILD') loadedStamp = null;
+					if (!(await sleepBounded())) break;
+					continue;
+				}
+				throw err;
+			}
+		} catch (err) {
+			admission?.release();
+			if (err?.code === 'STARTUP_TIMEOUT') {
+				break;
+			}
+			if (
+				err?.code === 'INTERRUPTED_MAINTENANCE' ||
+				err?.code === 'UNINSTALLED' ||
+				err?.code === 'UNSUPPORTED_BUNDLE'
+			) {
+				throw err;
+			}
+			if (isTransientReadError(err) && Date.now() < deadline) {
+				if (!(await sleepBounded())) break;
+				continue;
+			}
+			throw err;
+		}
+	}
+
+	const seconds = Math.max(1, Math.round(timeoutMs / 1000));
+	failWith(
+		\`Saturday is still updating or starting up (timed out after \${seconds} seconds). Check completion in Saturday Settings, then use Reconnect Saturday in your assistant client.\`,
+		'STARTUP_TIMEOUT'
+	);
+}
+
+function isMainEntry() {
+	if (!process.argv[1]) return false;
+	const argvPath = resolve(process.argv[1]);
+	if (import.meta.url === pathToFileURL(argvPath).href) return true;
+	try {
+		return import.meta.url === pathToFileURL(realpathSync(argvPath)).href;
+	} catch {
+		return false;
+	}
+}
+
+if (isMainEntry()) {
+	launchManagedMcp().catch((err) => {
+		if (!err?.reported) {
+			process.stderr.write(
+				\`Saturday MCP startup failed: \${err instanceof Error ? err.message : String(err)}\\n\`
+			);
+		}
+		process.exitCode = 1;
+		if (err?.code === 'STARTUP_TIMEOUT') {
+			const forceExit = setTimeout(() => process.exit(1), 100);
+			forceExit.unref?.();
+		}
+	});
+}
+`;
+}
+
+export async function installManagedMcpEntry(value = getInstallation()) {
+	const entryPath = managedMcpEntryPath(value);
+	if (!entryPath) return null;
+	const marker = managedMcpEntryMarker(value.installation_id);
+	const content = managedMcpEntrySource(value.installation_id);
+	await ownedText(entryPath, content, marker, 0o700);
+	return entryPath;
+}
+
+export async function removeManagedMcpEntry(value = getInstallation()) {
+	const entryPath = managedMcpEntryPath(value);
+	if (!entryPath || !existsSync(entryPath)) return { removed: false, path: entryPath };
+	const stat = await fs.lstat(entryPath);
+	const marker = managedMcpEntryMarker(value.installation_id);
+	if (
+		!stat.isFile() ||
+		stat.isSymbolicLink() ||
+		!(await fs.readFile(entryPath, 'utf8')).includes(marker)
+	) {
+		throw new Error('The managed MCP entry path is occupied by an unowned file. It was preserved.');
+	}
+	await fs.rm(entryPath, { force: true });
+	return { removed: true, path: entryPath };
+}
+
 // Only resolved installation values are exposed; never inherit unrelated process secrets.
 export function assistantConfiguration(value = getInstallation()) {
 	const env = {
@@ -958,9 +1465,10 @@ export function assistantConfiguration(value = getInstallation()) {
 		SATURDAY_EXTENSIONS_PATH: value.extension_code,
 		...(value.pdf_cache ? { PUPPETEER_CACHE_DIR: value.pdf_cache } : {})
 	};
+	const managedEntry = managedMcpEntryPath(value);
 	const entry = {
 		command: value.node_path,
-		args: [join(value.code_root, 'build', 'mcp', 'index.js')],
+		args: [managedEntry || join(value.code_root, 'build', 'mcp', 'index.js')],
 		env
 	};
 	const toml = [
@@ -1000,6 +1508,11 @@ export async function configureAssistantJson(
 		if (!object(config) || (config.mcpServers !== undefined && !object(config.mcpServers)))
 			throw new Error('Expected a JSON object with an optional mcpServers object.');
 		const entry = assistantConfiguration(value).entry;
+		const directEntry = {
+			command: value.node_path,
+			args: [join(value.code_root, 'build', 'mcp', 'index.js')],
+			env: entry.env
+		};
 		const existing = config.mcpServers?.saturday;
 		const canonical = (v) =>
 			Array.isArray(v)
@@ -1013,7 +1526,11 @@ export async function configureAssistantJson(
 					: v;
 		const same =
 			existing && JSON.stringify(canonical(existing)) === JSON.stringify(canonical(entry));
-		if (remove && existing && !same)
+		const sameOwnedDirect =
+			existing &&
+			value.mode === 'managed' &&
+			JSON.stringify(canonical(existing)) === JSON.stringify(canonical(directEntry));
+		if (remove && existing && !same && !sameOwnedDirect)
 			throw new Error(
 				'The Saturday entry belongs to another installation or has changed. Review it manually.'
 			);

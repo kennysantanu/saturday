@@ -14,21 +14,21 @@ You do not need to keep Saturday's web server running for the assistant to work.
 ## Connect
 
 1. Open Saturday and go to **Settings → Connect an assistant**.
-2. Copy the **Local desktop configuration**. Use the generated values for your computer, including the optional PDF cache. The structure is:
+2. Copy the **Local desktop configuration**. Managed installations emit `<install_root>/mcp-entry.mjs` beside `installation.json` so your client configuration survives replacing `app/` during updates; source checkouts emit `<code_root>/build/mcp/index.js`. Use the generated values for your computer, including the optional PDF cache. The structure is:
 
 ```json
 {
 	"mcpServers": {
 		"saturday": {
 			"command": "/path/to/node",
-			"args": ["/path/to/saturday/build/mcp/index.js"],
+			"args": ["/path/to/saturday-root/mcp-entry.mjs"],
 			"env": {
-				"SATURDAY_INSTALLATION_PATH": "/path/to/data/installation.json",
-				"SATURDAY_PROJECT_ROOT": "/path/to/saturday",
-				"SATURDAY_DB_PATH": "/path/to/data/saturday.db",
-				"SATURDAY_FILES_PATH": "/path/to/data/files",
-				"SATURDAY_EXTENSION_STATE_PATH": "/path/to/data/extensions",
-				"SATURDAY_EXTENSIONS_PATH": "/path/to/extension-packages"
+				"SATURDAY_INSTALLATION_PATH": "/path/to/saturday-root/installation.json",
+				"SATURDAY_PROJECT_ROOT": "/path/to/saturday-root/app",
+				"SATURDAY_DB_PATH": "/path/to/saturday-root/data/saturday.db",
+				"SATURDAY_FILES_PATH": "/path/to/saturday-root/data/files",
+				"SATURDAY_EXTENSION_STATE_PATH": "/path/to/saturday-root/data/extensions",
+				"SATURDAY_EXTENSIONS_PATH": "/path/to/saturday-root/extensions"
 			}
 		}
 	}
@@ -101,9 +101,9 @@ Career data is stored locally. Records read by an assistant are handled under th
 
 ## UI server independence and updates
 
-The assistant client owns its MCP process, so it can work while Saturday's UI is stopped. A UI-only restart does not require reconnecting MCP. For code updates, disconnect MCP before publication, reconnect after completion, and repeat the identity/read verification. Copy fresh configuration if runtime paths changed.
+The assistant client owns its MCP process, so it can work while Saturday's UI is stopped. A UI-only restart does not require reconnecting MCP. For ordinary updates, Saturday can run while a compatible (`drain_api: 1`) assistant stays open: after staging, the controller fences new work, waits up to two minutes for active work to finish, and disconnects connected runtimes cleanly before backup and publication. Managed installations configured with `mcp-entry.mjs` allow a single client redial to wait up to 25 seconds through maintenance or the `app/` rename interval before loading the updated build. Existing managed connectors updated from earlier builds need a one-time configuration refresh (`--replace --confirm` for JSON clients) to point at `mcp-entry.mjs`. For longer updates or clients that require manual reconnect, use **Reconnect Saturday** after completion, then repeat `get_saturday_info` and read a known record.
 
-You can ask a connected assistant to check for updates. It calls `check_for_updates`, explains the target, and waits for your approval before `update_saturday`. Disconnect all Saturday MCP clients immediately after that tool returns; the independent controller continues and waits up to two minutes for disconnection before publication. Follow completion in Settings, then reconnect and verify `get_saturday_info` plus a known record. A queued response is not installation success. See the [MCP update contract](mcp-reference.md#application-updates).
+You can ask a connected assistant to check for updates. It calls `check_for_updates`, explains the target, and waits for your approval before `update_saturday`. A queued receipt means the update was accepted, not finished; the independent controller stages software, drains active work, and retires compatible runtimes automatically before publication. Follow completion in Settings, use **Reconnect Saturday** if your client did not reconnect automatically, and verify `get_saturday_info` plus a known record. See the [MCP update contract](mcp-reference.md#application-updates).
 
 Follow the [installation guide](installation-guide.md#updates) for update/repair/uninstall commands. Uninstall retains client configuration; remove only Saturday's authorized entry separately, preferably before removing its runtime. See [client configuration formats](#client-configuration-formats) for the JSON helper and TOML handling.
 

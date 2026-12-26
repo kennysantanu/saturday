@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createServer as createHttpServer } from 'node:http';
 import { connect } from 'node:net';
 import { spawn } from 'node:child_process';
@@ -11,8 +12,12 @@ import { createInterface } from 'node:readline';
 import {
 	withServerActivity,
 	startServer,
+	stopForUpdate,
+	claimInstallationMaintenance,
+	readMaintenanceRecord,
 	reserveStartLock,
 	serverPaths,
+	serverSummary,
 	probeDetails
 } from '../src/lib/server/server-lifecycle.js';
 import { connectedClients } from '../src/lib/server/installation-operations.js';
@@ -282,6 +287,7 @@ test('owned background server reuses, handles collisions, protects active work a
 			const connectedHtml = await (await fetch(`${first.url}/settings`)).text();
 			assert.ok(connectedHtml.includes('Assistant connected'));
 			assert.ok(connectedHtml.includes('An assistant is connected to Saturday'));
+			assert.ok(connectedHtml.includes('disconnect your assistant automatically'));
 		} finally {
 			previewMcp.kill('SIGTERM');
 			await new Promise((res) => previewMcp.once('exit', res));
@@ -729,7 +735,7 @@ test('strict-port update restart enforces exact port at both launch points, veri
 				expectedBuild: installation.build,
 				heldStartLock: held,
 				retryOnce: true,
-				attemptTimeoutMs: 800,
+				attemptTimeoutMs: 2500,
 				cleanupTimeoutMs: 5000,
 				budgetMs: 30000
 			});
@@ -776,7 +782,7 @@ test('strict-port update restart enforces exact port at both launch points, veri
 			}
 		});
 
-		// 6. Retry exhaustion when both attempts time out (must fail with attempts === 2, never pass on success).
+		// 6. Retry exhaustion when both attempts time out (must fail with attempts === 2, never pass on success, and clean up the final failed supervisor).
 		const exhausted = await startServer({
 			requiredEndpoint: { port: fallbackPort, allowLan: false },
 			expectedBuild: installation.build,
@@ -786,18 +792,32 @@ test('strict-port update restart enforces exact port at both launch points, veri
 			budgetMs: 20000
 		}).then(
 			() => ({ ok: true }),
-			(err) => ({ ok: false, code: err.code, attempts: err.attempts })
+			(err) => ({ ok: false, code: err.code, attempts: err.attempts, message: err.message })
 		);
 		assert.equal(
 			exhausted.ok,
 			false,
 			'retry exhaustion test must not silently pass when startup succeeds'
 		);
-		assert.equal(exhausted.code, 'STARTUP_TIMEOUT');
+		assert.equal(
+			exhausted.code,
+			'STARTUP_TIMEOUT',
+			`expected STARTUP_TIMEOUT on exhaustion: ${JSON.stringify(exhausted)}`
+		);
 		assert.equal(
 			exhausted.attempts,
 			2,
 			`expected 2 attempts on exhaustion: ${JSON.stringify(exhausted)}`
+		);
+		assert.equal(
+			serverSummary().managed,
+			false,
+			'final failed supervisor is cleaned up before retry exhaustion rejects'
+		);
+		assert.equal(
+			existsSync(lockDir),
+			false,
+			'controller.lock is cleared before retry exhaustion rejects'
 		);
 		await run('scripts/start.mjs', ['stop', '--json'], env).catch(() => {});
 		await waitFor(async () => {
@@ -829,6 +849,7 @@ test('strict-port update restart enforces exact port at both launch points, veri
 			strictPort: true,
 			retryOnce: true
 		});
+		assert.equal(reclaimed.created, true, 'dead-owner lock reclaim launches a fresh supervisor');
 		assert.equal(
 			reclaimed.port,
 			fallbackPort,
@@ -897,6 +918,65 @@ test('strict-port update restart enforces exact port at both launch points, veri
 		);
 		liveOwnerProc.kill('SIGKILL');
 		await new Promise((r) => liveOwnerProc.once('exit', r));
+
+		// Verify real supervisor /stop-for-update validates controller's live claim and retains sole claim ownership.
+		const startedForUpdate = await startServer({
+			requiredEndpoint: { port: fallbackPort, allowLan: false },
+			expectedBuild: installation.build,
+			strictPort: true
+		});
+		assert.equal(startedForUpdate.managed, true);
+		const opId = '44444444-4444-4444-8444-444444444444';
+		const claim = await claimInstallationMaintenance({
+			persistent: false,
+			operationId: opId,
+			drainDeadline: Date.now() + 10000
+		});
+		try {
+			// Wrong generation is rejected without stopping supervisor.
+			await assert.rejects(
+				stopForUpdate({
+					operationId: opId,
+					expectedGeneration: '55555555-5555-4555-8555-555555555555',
+					token: claim.token
+				}),
+				{ code: 'SERVER_GENERATION_MISMATCH' }
+			);
+			// Wrong maintenance token is rejected by the supervisor.
+			await assert.rejects(
+				stopForUpdate({
+					operationId: opId,
+					expectedGeneration: startedForUpdate.generation,
+					token: '0'.repeat(64)
+				}),
+				{ code: 'INVALID_MAINTENANCE_CLAIM' }
+			);
+			// Valid live claim stops the owned supervisor and child while keeping maintenance.json owned by the controller!
+			const stopped = await stopForUpdate({
+				operationId: opId,
+				expectedGeneration: startedForUpdate.generation,
+				token: claim.token
+			});
+			assert.equal(stopped.accepted, true);
+			assert.equal(stopped.managed, true);
+			await waitFor(async () => {
+				try {
+					process.kill(startedForUpdate.pid, 0);
+					return false;
+				} catch {
+					return true;
+				}
+			});
+			const stillOwned = readMaintenanceRecord();
+			assert.equal(
+				stillOwned?.token,
+				claim.token,
+				'controller retains sole ownership of maintenance.json'
+			);
+			assert.equal(stillOwned?.persistent, false);
+		} finally {
+			await claim.release();
+		}
 	} finally {
 		for (const p of extraProcs) {
 			if (p && p.exitCode === null && p.signalCode === null) {
@@ -914,3 +994,171 @@ test('strict-port update restart enforces exact port at both launch points, veri
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test(
+	'strict-port restart kills a SIGTERM-ignoring web child when supervisor is signalled during failure shutdown and completes attempt 2',
+	{ skip: process.platform === 'win32' },
+	async () => {
+		const root = await mkdtemp(join(tmpdir(), 'saturday-sigterm-child-'));
+		const env = {
+			...process.env,
+			SATURDAY_PROJECT_ROOT: resolve('.'),
+			SATURDAY_DB_PATH: join(root, 'data', 'saturday.db'),
+			SATURDAY_FILES_PATH: join(root, 'data', 'files'),
+			SATURDAY_EXTENSION_STATE_PATH: join(root, 'data', 'extensions'),
+			SATURDAY_EXTENSIONS_PATH: join(root, 'extension-code'),
+			SATURDAY_INSTALLATION_PATH: ''
+		};
+		const prior = { ...process.env };
+		let attempt1ChildPid = null;
+		try {
+			const setup = await run(
+				'scripts/setup.mjs',
+				['--skip-dependencies', '--skip-build', '--skip-pdf', '--json'],
+				env
+			);
+			assert.equal(setup.status, 0, setup.stderr + setup.stdout);
+			const descriptorPath = JSON.parse(setup.stdout).descriptor_path;
+			const descriptor = JSON.parse(await readFile(descriptorPath, 'utf8'));
+
+			// Pick an available port for strict-port restart.
+			const portProbe = createHttpServer();
+			await new Promise((r) => portProbe.listen(0, '127.0.0.1', r));
+			const targetPort = portProbe.address().port;
+			await new Promise((r) => portProbe.close(r));
+
+			// Point a temporary code_root to real scripts/start.mjs and a test scripts/web.mjs:
+			// Attempt 1 holds targetPort unready and ignores SIGTERM; Attempt 2 serves valid /health.
+			const codeRoot = join(root, 'code-root');
+			await mkdir(join(codeRoot, 'scripts'), { recursive: true });
+			await mkdir(join(codeRoot, 'build'), { recursive: true });
+			await writeFile(join(codeRoot, 'build', 'index.js'), 'export {};\n');
+			await writeFile(
+				join(codeRoot, 'scripts', 'start.mjs'),
+				`await import(${JSON.stringify(pathToFileURL(resolve('scripts/start.mjs')).href)});\n`
+			);
+			const attempt1InfoPath = join(root, 'attempt1-web.json');
+			const sigtermFlagPath = join(root, 'attempt1-sigterm.flag');
+			const webScript = `
+import { createServer } from 'node:http';
+import { existsSync, writeFileSync } from 'node:fs';
+
+const port = Number(process.env.PORT);
+const attempt1InfoPath = ${JSON.stringify(attempt1InfoPath)};
+const sigtermFlagPath = ${JSON.stringify(sigtermFlagPath)};
+const installationId = ${JSON.stringify(descriptor.installation_id)};
+const buildInfo = ${JSON.stringify(descriptor.build)};
+
+if (!existsSync(attempt1InfoPath)) {
+	process.on('SIGTERM', () => {
+		writeFileSync(sigtermFlagPath, String(Date.now()));
+	});
+	const server = createServer((_req, res) => {
+		res.writeHead(503, { 'content-type': 'application/json' });
+		res.end(JSON.stringify({ app: 'saturday', status: 'unavailable' }));
+	});
+	server.listen(port, '127.0.0.1', () => {
+		writeFileSync(
+			attempt1InfoPath,
+			JSON.stringify({
+				pid: process.pid,
+				port,
+				generation: process.env.SATURDAY_SERVER_GENERATION
+			})
+		);
+	});
+	setInterval(() => {}, 60000);
+} else {
+	const server = createServer((req, res) => {
+		if (req.url === '/health') {
+			res.writeHead(200, { 'content-type': 'application/json' });
+			res.end(
+				JSON.stringify({
+					app: 'saturday',
+					status: 'ready',
+					storage: { ok: true },
+					installation_id: installationId,
+					server_generation: process.env.SATURDAY_SERVER_GENERATION,
+					allow_lan: process.env.SATURDAY_RUNNING_ALLOW_LAN === 'true',
+					build: buildInfo
+				})
+			);
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	server.listen(port, '127.0.0.1');
+	const stop = () => {
+		server.closeAllConnections?.();
+		server.close(() => process.exit(0));
+	};
+	process.on('SIGTERM', stop);
+	process.on('SIGINT', stop);
+}
+`;
+			await writeFile(join(codeRoot, 'scripts', 'web.mjs'), webScript);
+			descriptor.code_root = codeRoot;
+			await writeFile(descriptorPath, JSON.stringify(descriptor, null, 2));
+
+			env.SATURDAY_PROJECT_ROOT = codeRoot;
+			env.SATURDAY_INSTALLATION_PATH = descriptorPath;
+			Object.assign(process.env, env);
+
+			// launch() times out at 15s and enters finish() -> halt() (SIGTERM + 8s SIGKILL).
+			// attemptTimeoutMs: 17000 triggers cleanupOwnedSupervisor's SIGTERM right during failure shutdown.
+			const retried = await startServer({
+				requiredEndpoint: { port: targetPort, allowLan: false },
+				expectedBuild: descriptor.build,
+				strictPort: true,
+				retryOnce: true,
+				attemptTimeoutMs: 17000,
+				cleanupTimeoutMs: 15000,
+				budgetMs: 45000
+			});
+
+			assert.equal(existsSync(attempt1InfoPath), true, 'attempt 1 web child started');
+			const attempt1Info = JSON.parse(await readFile(attempt1InfoPath, 'utf8'));
+			attempt1ChildPid = attempt1Info.pid;
+			assert.equal(
+				existsSync(sigtermFlagPath),
+				true,
+				'attempt 1 web child received and ignored SIGTERM during supervisor failure shutdown'
+			);
+			assert.throws(
+				() => process.kill(attempt1Info.pid, 0),
+				{ code: 'ESRCH' },
+				'attempt 1 SIGTERM-ignoring web child was killed by supervisor SIGKILL'
+			);
+			assert.equal(retried.attempts, 2, 'attempt 2 ran and succeeded after full cleanup');
+			assert.equal(retried.port, targetPort);
+			assert.notEqual(retried.generation, attempt1Info.generation);
+			assert.equal(retried.managed, true);
+
+			// Stop attempt 2 and confirm controller.lock is clear.
+			await run('scripts/start.mjs', ['stop', '--json'], env);
+			const lockDir = join(serverPaths().root, 'controller.lock');
+			await waitFor(async () => {
+				try {
+					process.kill(retried.pid, 0);
+					return false;
+				} catch {
+					return !existsSync(lockDir);
+				}
+			});
+			assert.equal(existsSync(lockDir), false, 'controller.lock is clear after shutdown');
+		} finally {
+			if (attempt1ChildPid) {
+				try {
+					process.kill(attempt1ChildPid, 'SIGKILL');
+				} catch {
+					// Already dead.
+				}
+			}
+			await run('scripts/start.mjs', ['stop', '--json'], env).catch(() => {});
+			for (const key of Object.keys(process.env)) if (!(key in prior)) delete process.env[key];
+			Object.assign(process.env, prior);
+			await rm(root, { recursive: true, force: true });
+		}
+	}
+);

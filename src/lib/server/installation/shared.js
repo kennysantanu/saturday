@@ -322,6 +322,7 @@ export function operationStatus(config = getInstallation()) {
 		started_at: state.started_at,
 		completed_at: state.completed_at,
 		logs: state.log,
+		drain: state.drain ?? null,
 		recovery: state.recovery,
 		reconnect_required: state.reconnect_required,
 		configuration_changed: state.configuration_changed,

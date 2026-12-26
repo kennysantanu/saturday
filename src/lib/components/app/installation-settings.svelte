@@ -179,7 +179,7 @@
 							? 'The UI is stopped. Your data and backups are retained for reinstall.'
 							: 'The UI is stopped. The confirmed owned data was removed.'
 						: progress.step ||
-							'Saturday is ready. Reconnect your assistant to load the new MCP code.',
+							'Saturday is ready. If your assistant did not reconnect automatically, use Reconnect Saturday, then verify with get_saturday_info.',
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
 				action:
@@ -191,13 +191,25 @@
 		}
 		if (progress.error || status === 'failed') {
 			const title =
-				progress.error_code === 'MCP_CONNECTED'
-					? progress.error?.startsWith('Could not verify')
-						? 'Assistant connection unverified'
-						: 'Assistant still connected'
-					: progress.operation === 'update'
-						? 'Update failed'
-						: 'Installation operation failed';
+				progress.error_code === 'DRAIN_TIMEOUT'
+					? 'Active work did not finish in time'
+					: progress.error_code === 'OLD_RUNTIME_CONNECTED'
+						? 'Older assistant runtime connected'
+						: progress.error_code === 'UNMANAGED_WEB_RUNTIME'
+							? 'Unmanaged Saturday server running'
+							: progress.error_code === 'UNVERIFIED_RUNTIME'
+								? 'Assistant connection unverified'
+								: progress.error_code === 'RETIRE_FAILED'
+									? 'Assistant disconnect incomplete'
+									: progress.error_code === 'MCP_CONNECTED'
+										? progress.error?.startsWith('Could not verify')
+											? 'Assistant connection unverified'
+											: progress.error?.includes('role: web')
+												? 'Saturday web server still running'
+												: 'Assistant still connected'
+										: progress.operation === 'update'
+											? 'Update failed'
+											: 'Installation operation failed';
 			return {
 				...base,
 				state: 'failed',
@@ -1104,9 +1116,9 @@
 							Install {target?.display || target?.version || target?.id || 'the checked build'}?
 						</p>
 						<p class="text-sm text-muted-foreground">
-							Staging and verified recovery backups run before replacing the app. Quit your
-							assistant app or disconnect Saturday; Saturday waits up to two minutes after building.
-							Data will be preserved.
+							Staging and verified recovery backups run before replacing the app. Saturday waits up
+							to two minutes for active work to finish, then pauses and disconnects connected
+							assistants automatically. Data will be preserved.
 						</p>
 						<div class="form-actions">
 							<Button type="submit" variant="default">Update Saturday</Button>
@@ -1117,7 +1129,7 @@
 			<ConfirmDialog
 				bind:open={updateDialog}
 				title="Update Saturday?"
-				description={`Install ${target?.display || target?.version || target?.id || 'the checked build'} after staging and verified recovery backups. Quit your assistant app or disconnect Saturday; Saturday waits up to two minutes after building. Data will be preserved.`}
+				description={`Install ${target?.display || target?.version || target?.id || 'the checked build'} after staging and verified recovery backups. Saturday waits up to two minutes for active work to finish, then pauses and disconnects connected assistants automatically. Data will be preserved.`}
 				confirmLabel="Update Saturday"
 				formId="update-saturday"
 				returnFocus={() => updateButtonRef?.focus()}

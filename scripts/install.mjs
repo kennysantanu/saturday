@@ -730,6 +730,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 			queueCheckedUpdate,
 			retryUpdateStart,
 			executeOperation,
+			inspectUpdatePreflightLeases,
+			formatPreflightBlockError,
 			connectedClients
 		} = operations || {};
 		let result;
@@ -763,6 +765,39 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
 					`Update available: ${label}. Local source changes block updating; commit or preserve them, then check again.`
 				);
 				process.exitCode = 1;
+			} else if (inspectUpdatePreflightLeases) {
+				const preflight = await inspectUpdatePreflightLeases();
+				if (!preflight.ok) {
+					const blockErr = formatPreflightBlockError(preflight);
+					say(`Update available: ${label}. ${blockErr.message}`);
+					process.exitCode = 1;
+				} else {
+					say(
+						`Update available: ${label}${target.commit ? ` (commit ${target.commit.slice(0, 12)})` : ''}`
+					);
+					if (target.compare_url) say(`Changes: ${target.compare_url}`);
+					if (target.notes) say(`Notes:\n${target.notes.slice(0, 2000)}`);
+					if (values.confirm && (await confirmUpdate(label, values.json))) {
+						const queued = queueCheckedUpdate
+							? await queueCheckedUpdate({
+									checkId: check.id,
+									confirm: true,
+									waitForDisconnect: true,
+									retryPdf: values['retry-pdf']
+								})
+							: await queueOperation('update', {
+									check_id: check.id,
+									confirm: true,
+									retry_pdf: values['retry-pdf']
+								});
+						result = await waitForOperation(queued, values.background, operationStatus);
+					} else {
+						say(
+							`Update not started. To install this reviewed check within 15 minutes, run:\nnode scripts/install.mjs update${values.installation ? ` --installation "${resolve(values.installation)}"` : ''} --check-id ${check.id} --confirm`
+						);
+						process.exitCode = 1;
+					}
+				}
 			} else if (connectedClients && (await connectedClients())) {
 				say(
 					`Update available: ${label}. An assistant is connected to Saturday; quit the assistant app or disconnect Saturday, then run the update again.`

@@ -24,6 +24,9 @@ export async function connectMcp({
 		pending.clear();
 	};
 	child.on('error', fail);
+	const exited = new Promise((resolve) => {
+		child.once('exit', (code, signal) => resolve({ code, signal }));
+	});
 	child.on('exit', () => fail(new Error(`MCP exited: ${stderr}`)));
 	lines.on('line', (line) => {
 		let message;
@@ -66,6 +69,8 @@ export async function connectMcp({
 			JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n'
 		);
 		return {
+			child,
+			exited,
 			request,
 			initialized,
 			close,

@@ -13,6 +13,8 @@ import {
 	existsSync,
 	readdirSync,
 	unlinkSync,
+	rmdirSync,
+	rmSync,
 	appendFileSync,
 	statSync,
 	lstatSync
@@ -54,20 +56,25 @@ export const serverPaths = () => {
 		root,
 		record: join(root, 'server.json'),
 		maintenance: join(root, 'maintenance.json'),
-		activities: join(root, 'activities')
+		maintenanceLock: join(root, 'maintenance.lock'),
+		activities: join(root, 'activities'),
+		drain: join(root, 'drain')
 	};
 };
 function validateStatePaths() {
 	const paths = serverPaths();
-	for (const path of [paths.root, paths.activities]) {
+	for (const path of [paths.root, paths.activities, paths.drain]) {
 		if (existsSync(path)) {
 			const stat = lstatSync(path);
 			if (stat.isSymbolicLink() || !stat.isDirectory())
 				throw new Error('Unsafe server state directory. Repair without resetting data.');
 		}
 	}
-	if (existsSync(paths.maintenance) && !lstatSync(paths.maintenance).isFile())
-		throw new Error('Unsafe server maintenance state. Repair without resetting data.');
+	if (existsSync(paths.maintenance)) {
+		const stat = lstatSync(paths.maintenance);
+		if (stat.isSymbolicLink() || !stat.isFile())
+			throw new Error('Unsafe server maintenance state. Repair without resetting data.');
+	}
 }
 const alive = (pid) => {
 	if (!Number.isSafeInteger(pid) || pid < 1) return false;
@@ -78,14 +85,113 @@ const alive = (pid) => {
 		return e.code === 'EPERM';
 	}
 };
-function maintenanceActive() {
+function tokensEqual(a, b) {
+	if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+	const bufA = Buffer.from(a, 'utf8');
+	const bufB = Buffer.from(b, 'utf8');
+	return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+export function readMaintenanceRecord() {
 	validateStatePaths();
 	const path = serverPaths().maintenance;
-	if (!existsSync(path)) return false;
-	const record = JSON.parse(readFileSync(path, 'utf8'));
+	let raw;
+	try {
+		const stat = lstatSync(path);
+		if (stat.isSymbolicLink() || !stat.isFile())
+			throw new Error('Unsafe server maintenance state. Repair without resetting data.');
+		raw = readFileSync(path, 'utf8');
+	} catch (e) {
+		if (e.code === 'ENOENT') return null;
+		throw e;
+	}
+	return JSON.parse(raw);
+}
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+function cleanupDrainDirSync(paths, operationId) {
+	if (typeof operationId !== 'string' || !UUID_RE.test(operationId)) return;
+	try {
+		if (!existsSync(paths.drain)) return;
+		const drainRootStat = lstatSync(paths.drain);
+		if (drainRootStat.isSymbolicLink() || !drainRootStat.isDirectory()) return;
+		const opDir = join(paths.drain, operationId);
+		if (!existsSync(opDir)) return;
+		const opStat = lstatSync(opDir);
+		if (opStat.isSymbolicLink() || !opStat.isDirectory()) return;
+		rmSync(opDir, { recursive: true, force: true });
+	} catch {
+		// Best-effort cleanup of abandoned drain acknowledgments.
+	}
+}
+async function cleanupDrainDir(paths, operationId) {
+	if (typeof operationId !== 'string' || !UUID_RE.test(operationId)) return;
+	try {
+		if (!existsSync(paths.drain)) return;
+		const drainRootStat = await fs.lstat(paths.drain);
+		if (drainRootStat.isSymbolicLink() || !drainRootStat.isDirectory()) return;
+		const opDir = join(paths.drain, operationId);
+		if (!existsSync(opDir)) return;
+		const opStat = await fs.lstat(opDir);
+		if (opStat.isSymbolicLink() || !opStat.isDirectory()) return;
+		await fs.rm(opDir, { recursive: true, force: true });
+	} catch {
+		// Best-effort cleanup of abandoned drain acknowledgments.
+	}
+}
+function tryCleanupDeadMaintenanceSync(paths, expectedToken) {
+	let lockOwner = null;
+	try {
+		mkdirSync(paths.maintenanceLock, { mode: 0o700 });
+		lockOwner = join(paths.maintenanceLock, `${process.pid}-${randomUUID()}.owner`);
+		writeFileSync(lockOwner, '', { flag: 'wx', mode: 0o600 });
+	} catch (e) {
+		if (e.code === 'EEXIST') {
+			// Another process is actively cleaning or claiming maintenance. Re-read below without unlinking.
+			return false;
+		}
+		if (e.code === 'ENOENT') return false;
+		throw e;
+	}
+	try {
+		let current;
+		try {
+			const stat = lstatSync(paths.maintenance);
+			if (stat.isSymbolicLink() || !stat.isFile()) return false;
+			current = JSON.parse(readFileSync(paths.maintenance, 'utf8'));
+		} catch (e) {
+			if (e.code === 'ENOENT') return true;
+			throw e;
+		}
+		if (!current.persistent && !alive(current.pid) && tokensEqual(current.token, expectedToken)) {
+			try {
+				unlinkSync(paths.maintenance);
+			} catch (e) {
+				if (e.code !== 'ENOENT') throw e;
+			}
+			cleanupDrainDirSync(paths, current.operation_id);
+			return true;
+		}
+		return false;
+	} finally {
+		try {
+			if (lockOwner) unlinkSync(lockOwner);
+		} catch {
+			// Ignore ENOENT during lock release.
+		}
+		try {
+			rmdirSync(paths.maintenanceLock);
+		} catch {
+			// Ignore ENOENT/ENOTEMPTY during lock release.
+		}
+	}
+}
+function maintenanceActive() {
+	validateStatePaths();
+	const paths = serverPaths();
+	const record = readMaintenanceRecord();
+	if (!record) return false;
 	if (
 		process.env.SATURDAY_MAINTENANCE_TOKEN &&
-		record.token === process.env.SATURDAY_MAINTENANCE_TOKEN &&
+		tokensEqual(record.token, process.env.SATURDAY_MAINTENANCE_TOKEN) &&
 		alive(record.pid)
 	)
 		return false;
@@ -94,18 +200,33 @@ function maintenanceActive() {
 		fail(
 			'Interrupted installation maintenance requires repair. Run the installation repair command.'
 		);
-	unlinkSync(path);
+	if (tryCleanupDeadMaintenanceSync(paths, record.token)) return false;
+	// Re-check in case another process claimed a brand-new fence concurrently.
+	const latest = readMaintenanceRecord();
+	if (!latest) return false;
+	if (
+		process.env.SATURDAY_MAINTENANCE_TOKEN &&
+		tokensEqual(latest.token, process.env.SATURDAY_MAINTENANCE_TOKEN) &&
+		alive(latest.pid)
+	)
+		return false;
+	if (alive(latest.pid)) return true;
+	if (latest.persistent)
+		fail(
+			'Interrupted installation maintenance requires repair. Run the installation repair command.'
+		);
 	return false;
 }
-export function withServerActivity(operation) {
-	if (activity.getStore()) return operation();
+export function acquireServerActivity() {
 	const paths = serverPaths();
-	if (!existsSync(paths.record) && !existsSync(paths.maintenance)) return operation();
 	if (maintenanceActive()) fail('Saturday is stopping or restarting. Retry after it is ready.');
 	mkdirSync(paths.activities, { recursive: true, mode: 0o700 });
 	const marker = join(paths.activities, `${process.pid}-${randomUUID()}.json`);
 	writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
+	let released = false;
 	const release = () => {
+		if (released) return;
+		released = true;
 		try {
 			unlinkSync(marker);
 		} catch (e) {
@@ -114,6 +235,16 @@ export function withServerActivity(operation) {
 	};
 	try {
 		if (maintenanceActive()) fail('Saturday is stopping or restarting. Retry after it is ready.');
+	} catch (e) {
+		release();
+		throw e;
+	}
+	return { marker, release };
+}
+export function withServerActivity(operation) {
+	if (activity.getStore()) return operation();
+	const { release } = acquireServerActivity();
+	try {
 		const result = activity.run(true, operation);
 		if (result?.then) return Promise.resolve(result).finally(release);
 		release();
@@ -123,51 +254,249 @@ export function withServerActivity(operation) {
 		throw e;
 	}
 }
-export async function claimInstallationMaintenance({ persistent = false, recover = false } = {}) {
-	const existing = serverPaths().maintenance;
-	if (recover && existsSync(existing)) {
-		const record = JSON.parse(readFileSync(existing, 'utf8'));
-		if (
-			!alive(record.pid) &&
-			record.persistent &&
-			record.installation_id === getInstallation().installation_id
-		)
-			await fs.rm(existing);
-	}
-	const paths = serverPaths();
-	maintenanceActive();
-	await fs.mkdir(paths.root, { recursive: true, mode: 0o700 });
-	await fs.writeFile(
-		paths.maintenance,
-		JSON.stringify({
-			pid: process.pid,
-			token: randomBytes(32).toString('hex'),
-			persistent,
-			installation_id: getInstallation().installation_id
-		}),
-		{
-			flag: 'wx',
-			mode: 0o600
-		}
-	);
+export async function withResponseServerActivity(operation) {
+	if (activity.getStore()) return operation();
+	const { release } = acquireServerActivity();
+	let response;
 	try {
-		const markers = existsSync(paths.activities) ? readdirSync(paths.activities) : [];
+		response = await activity.run(true, operation);
+	} catch (e) {
+		release();
+		throw e;
+	}
+	if (!response || typeof response !== 'object' || !response.body) {
+		release();
+		return response;
+	}
+	const reader = response.body.getReader();
+	const wrapped = new ReadableStream({
+		async pull(controller) {
+			try {
+				const result = await reader.read();
+				if (result.done) {
+					controller.close();
+					release();
+				} else {
+					controller.enqueue(result.value);
+				}
+			} catch (err) {
+				release();
+				controller.error(err);
+			}
+		},
+		async cancel(reason) {
+			try {
+				return await reader.cancel(reason);
+			} finally {
+				release();
+			}
+		}
+	});
+	return new Response(wrapped, {
+		status: response.status,
+		statusText: response.statusText,
+		headers: response.headers
+	});
+}
+function inspectActivitiesAndBackupLock(paths) {
+	const liveActivityPids = [];
+	const deadMarkers = [];
+	if (existsSync(paths.activities)) {
+		const markers = readdirSync(paths.activities);
 		for (const name of markers) {
 			const match = /^(\d+)-[a-f0-9-]+\.json$/.exec(name);
 			if (!match) fail('Unrecognized activity state requires repair.');
-			if (alive(Number(match[1])))
-				fail('A data operation is running. Wait for it to finish before stopping or restarting.');
-			await fs.rm(join(paths.activities, name), { force: true });
+			const pid = Number(match[1]);
+			if (alive(pid)) liveActivityPids.push(pid);
+			else deadMarkers.push(join(paths.activities, name));
 		}
-		// Backup streaming holds its own operation lock outside transaction/file guards.
-		const lock = join(getInstallation().database_backups, 'operations.lock');
-		if (existsSync(lock) && readdirSync(lock).some((n) => alive(Number(/^(\d+)-/.exec(n)?.[1]))))
-			fail('A backup operation is running. Wait for it to finish.');
-		return () => fs.rm(paths.maintenance, { force: true });
-	} catch (e) {
-		await fs.rm(paths.maintenance, { force: true });
-		throw e;
 	}
+	const backupLockPath = join(getInstallation().database_backups, 'operations.lock');
+	const backupLock = inspectDirectoryLock(backupLockPath);
+	return { liveActivityPids, deadMarkers, backupBusy: !backupLock.clear, backupLock };
+}
+async function removeOwnedMaintenance(paths, expectedToken) {
+	if (!existsSync(paths.root) || !existsSync(paths.maintenance)) return;
+	const releaseLock = await acquireDirectoryLock(paths.maintenanceLock, { attempts: 40 });
+	try {
+		const current = readMaintenanceRecord();
+		if (current && tokensEqual(current.token, expectedToken)) {
+			await fs.rm(paths.maintenance, { force: true });
+		}
+	} finally {
+		if (releaseLock) await releaseLock();
+	}
+}
+export async function claimInstallationMaintenance({
+	persistent = false,
+	recover = false,
+	operationId,
+	drainDeadline
+} = {}) {
+	const installation = getInstallation();
+	const paths = serverPaths();
+	validateStatePaths();
+	await fs.mkdir(paths.root, { recursive: true, mode: 0o700 });
+	const token = randomBytes(32).toString('hex');
+	const isUpdateClaim = typeof operationId === 'string' && operationId.length > 0;
+	const deadline = Number.isFinite(drainDeadline) ? drainDeadline : Date.now() + 120000;
+	const initialRecord = {
+		pid: process.pid,
+		token,
+		persistent: Boolean(persistent),
+		installation_id: installation.installation_id,
+		...(isUpdateClaim
+			? {
+					operation_id: operationId,
+					phase: 'drain',
+					drain_deadline: deadline,
+					retire_instances: [],
+					created_at: new Date().toISOString()
+				}
+			: {})
+	};
+
+	const releaseLock = await acquireDirectoryLock(paths.maintenanceLock, { attempts: 40 });
+	try {
+		const existing = readMaintenanceRecord();
+		if (existing) {
+			if (alive(existing.pid)) {
+				fail('Installation maintenance is already running.');
+			}
+			if (existing.persistent) {
+				if (!recover || existing.installation_id !== installation.installation_id) {
+					fail(
+						'Interrupted installation maintenance requires repair. Run the installation repair command.'
+					);
+				}
+			}
+			await fs.rm(paths.maintenance, { force: true });
+			await cleanupDrainDir(paths, existing.operation_id);
+		}
+		await atomicJson(paths.maintenance, initialRecord);
+	} finally {
+		if (releaseLock) await releaseLock();
+	}
+
+	if (!isUpdateClaim) {
+		try {
+			const { liveActivityPids, deadMarkers, backupBusy } = inspectActivitiesAndBackupLock(paths);
+			for (const markerPath of deadMarkers) {
+				await fs.rm(markerPath, { force: true });
+			}
+			if (liveActivityPids.length > 0)
+				fail('A data operation is running. Wait for it to finish before stopping or restarting.');
+			if (backupBusy) fail('A backup operation is running. Wait for it to finish.');
+			return () => removeOwnedMaintenance(paths, token);
+		} catch (e) {
+			await removeOwnedMaintenance(paths, token);
+			throw e;
+		}
+	}
+
+	let currentRecord = { ...initialRecord };
+	let released = false;
+	const assertOwned = () => {
+		if (released) fail('Maintenance claim has already been released.', 'MAINTENANCE_RELEASED');
+		const onDisk = readMaintenanceRecord();
+		if (!onDisk || onDisk.pid !== process.pid || !tokensEqual(onDisk.token, token))
+			fail('Maintenance fence ownership was lost before publication.', 'MAINTENANCE_LOST');
+		return onDisk;
+	};
+	const release = async () => {
+		if (released) return;
+		released = true;
+		await removeOwnedMaintenance(paths, token);
+		await fs.rm(join(paths.drain, operationId), { recursive: true, force: true }).catch(() => {});
+	};
+	const commitExit = async (retireInstances = []) => {
+		const releaseMutLock = await acquireDirectoryLock(paths.maintenanceLock, { attempts: 40 });
+		try {
+			const onDisk = assertOwned();
+			currentRecord = {
+				...onDisk,
+				phase: 'exit',
+				retire_instances: retireInstances.map(({ pid, instance_id }) => ({ pid, instance_id })),
+				exit_committed_at: new Date().toISOString()
+			};
+			await atomicJson(paths.maintenance, currentRecord);
+		} finally {
+			if (releaseMutLock) await releaseMutLock();
+		}
+	};
+	const promotePersistent = async () => {
+		const releaseMutLock = await acquireDirectoryLock(paths.maintenanceLock, { attempts: 40 });
+		try {
+			const onDisk = assertOwned();
+			currentRecord = {
+				...onDisk,
+				persistent: true,
+				phase: 'publishing',
+				promoted_at: new Date().toISOString()
+			};
+			await atomicJson(paths.maintenance, currentRecord);
+		} finally {
+			if (releaseMutLock) await releaseMutLock();
+		}
+	};
+	const waitForQuiet = async ({ checkQuiet, pollIntervalMs = 150, onProgress } = {}) => {
+		for (;;) {
+			assertOwned();
+			const { liveActivityPids, deadMarkers, backupBusy } = inspectActivitiesAndBackupLock(paths);
+			for (const markerPath of deadMarkers) {
+				await fs.rm(markerPath, { force: true });
+			}
+			const checkResult = checkQuiet
+				? await checkQuiet({
+						liveActivityPids,
+						backupBusy,
+						token,
+						operationId,
+						drainDir: join(paths.drain, operationId)
+					})
+				: { quiet: true };
+			if (liveActivityPids.length === 0 && !backupBusy && checkResult?.quiet === true) {
+				return { quiet: true, ...checkResult };
+			}
+			if (onProgress) {
+				await onProgress({ liveActivityPids, backupBusy, checkResult });
+			}
+			const remainingMs = deadline - Date.now();
+			if (remainingMs <= 0) {
+				const reasons = [];
+				if (liveActivityPids.length > 0)
+					reasons.push(
+						`in-flight web or data work (PID ${[...new Set(liveActivityPids)].join(', ')})`
+					);
+				if (backupBusy) reasons.push('an active backup operation');
+				if (checkResult?.busySummary) reasons.push(checkResult.busySummary);
+				const detail = reasons.length ? reasons.join(', ') : 'active work';
+				throw Object.assign(
+					new Error(
+						`Timed out waiting for ${detail} to finish. Your installed build and data are unchanged, and active connections stayed open.`
+					),
+					{
+						code: 'DRAIN_TIMEOUT',
+						details: {
+							liveActivityPids,
+							backupBusy,
+							busyMcpPids: checkResult?.busyMcpPids ?? []
+						}
+					}
+				);
+			}
+			await delay(Math.min(pollIntervalMs, remainingMs));
+		}
+	};
+	return {
+		token,
+		operationId,
+		drainDeadline: deadline,
+		waitForQuiet,
+		commitExit,
+		promotePersistent,
+		release
+	};
 }
 function readRecord() {
 	validateStatePaths();
@@ -211,6 +540,9 @@ function readRecord() {
 	if (record.installation_id !== getInstallation().installation_id)
 		throw new Error('Server state belongs to another installation.');
 	return record;
+}
+export function readServerRecord() {
+	return readRecord();
 }
 export function serverSummary() {
 	const record = readRecord();
@@ -430,6 +762,36 @@ export async function controlServer(operation, { defer = false } = {}) {
 	if (!response.ok) throw new Error(result.error ?? 'Server control failed.');
 	return result;
 }
+export async function stopForUpdate({ operationId, expectedGeneration, token } = {}) {
+	if (typeof operationId !== 'string' || !operationId || typeof token !== 'string' || !token)
+		throw Object.assign(
+			new Error('Update stop requires an active operation ID and maintenance token.'),
+			{
+				code: 'INVALID_STOP_REQUEST'
+			}
+		);
+	const record = readRecord();
+	if (!record || !alive(record.pid)) {
+		return { accepted: false, managed: false };
+	}
+	if (expectedGeneration && record.generation !== expectedGeneration) {
+		throw Object.assign(new Error('Saturday server generation changed before update stop.'), {
+			code: 'SERVER_GENERATION_MISMATCH'
+		});
+	}
+	const response = await fetch(`http://127.0.0.1:${record.control_port}/stop-for-update`, {
+		method: 'POST',
+		headers: { authorization: `Bearer ${record.token}`, 'content-type': 'application/json' },
+		body: JSON.stringify({ operationId, expectedGeneration: expectedGeneration ?? null, token }),
+		signal: AbortSignal.timeout(4000)
+	});
+	const result = await response.json();
+	if (!response.ok)
+		throw Object.assign(new Error(result.error ?? 'Update server stop failed.'), {
+			code: result.code || 'STOP_FOR_UPDATE_FAILED'
+		});
+	return { ...result, managed: true, pid: record.pid, child_pid: record.child_pid ?? null };
+}
 export async function commitServerControl(generation) {
 	const record = readRecord();
 	if (!record || !alive(record.pid)) return;
@@ -505,7 +867,13 @@ export async function reserveStartLock({ attempts = 100 } = {}) {
 function isControllerLockClear(paths) {
 	return inspectDirectoryLock(join(paths.root, 'controller.lock')).clear;
 }
-async function cleanupOwnedSupervisor(record, paths, installation, deadline) {
+async function cleanupOwnedSupervisor(
+	record,
+	paths,
+	installation,
+	deadline,
+	context = 'before retry'
+) {
 	if (
 		!record ||
 		record.installation_id !== installation.installation_id ||
@@ -564,7 +932,7 @@ async function cleanupOwnedSupervisor(record, paths, installation, deadline) {
 	return {
 		ok: false,
 		code: 'CLEANUP_INCOMPLETE',
-		message: `Previous Saturday startup did not finish cleaning up (${remaining}) before retry.`,
+		message: `Previous Saturday startup did not finish cleaning up (${remaining})${context ? ` ${context}` : ''}.`,
 		signaledSup,
 		signaledChild
 	};
@@ -696,6 +1064,7 @@ export async function startServer({
 			if (Date.now() >= totalDeadline)
 				return {
 					ok: false,
+					spawned: false,
 					code: 'RESTART_TIMEOUT',
 					message: 'Restart verification budget expired.',
 					nonRetryable: true,
@@ -704,6 +1073,7 @@ export async function startServer({
 			if (!isControllerLockClear(paths))
 				return {
 					ok: false,
+					spawned: false,
 					code: 'CLEANUP_INCOMPLETE',
 					message: 'controller.lock is still present; refusing to launch a duplicate supervisor.',
 					nonRetryable: true,
@@ -717,6 +1087,7 @@ export async function startServer({
 				if (h.app === 'saturday' && h.installation_id === installation.installation_id)
 					return {
 						ok: false,
+						spawned: false,
 						code: 'UNMANAGED_CONFLICT',
 						message:
 							'An unmanaged Saturday server is already running on the required port. Stop its terminal before retrying.',
@@ -731,6 +1102,7 @@ export async function startServer({
 			} catch (e) {
 				return {
 					ok: false,
+					spawned: false,
 					code: e.code || 'PORT_OCCUPIED',
 					message: e.message,
 					nonRetryable: true,
@@ -775,6 +1147,7 @@ export async function startServer({
 					const code = current.error_code || 'STARTUP_FAILED';
 					return {
 						ok: false,
+						spawned: true,
 						code,
 						message: current.error || 'Saturday failed during startup.',
 						nonRetryable: NON_RETRYABLE_START_CODES.has(code),
@@ -782,11 +1155,21 @@ export async function startServer({
 					};
 				}
 				if (!alive(child.pid)) {
+					try {
+						const latest = readRecord();
+						if (latest?.pid === child.pid) {
+							current = latest;
+							lastRecord = latest;
+						}
+					} catch {
+						// Record may be unreadable.
+					}
 					const code =
 						(current?.pid === child.pid && current.error_code) ||
 						(lastRecord?.error_code ?? 'STARTUP_EXITED');
 					return {
 						ok: false,
+						spawned: true,
 						code,
 						message:
 							(current?.pid === child.pid && current.error) ||
@@ -806,6 +1189,7 @@ export async function startServer({
 					if (detail.fatal)
 						return {
 							ok: false,
+							spawned: true,
 							code: detail.code,
 							message: detail.reason,
 							nonRetryable: true,
@@ -821,6 +1205,7 @@ export async function startServer({
 			};
 			return {
 				ok: false,
+				spawned: true,
 				code: 'STARTUP_TIMEOUT',
 				message: `Saturday did not become ready. Check ${join(installation.logs, 'server.log')}.`,
 				nonRetryable: false,
@@ -967,13 +1352,32 @@ export async function startServer({
 			};
 		}
 
+		const cleanupSpawnedFailure = async (attempt) => {
+			if (!attempt?.spawned || !attempt.record) return { ok: true };
+			const finalCleanupDeadline = Math.min(
+				Date.now() + cleanupTimeoutMs,
+				Math.max(totalDeadline, Date.now() + Math.min(cleanupTimeoutMs, 5000))
+			);
+			return cleanupOwnedSupervisor(attempt.record, paths, installation, finalCleanupDeadline, '');
+		};
+		const throwFailedAttempt = async (attempt, attempts) => {
+			const cleaned = await cleanupSpawnedFailure(attempt);
+			if (!cleaned.ok)
+				throw Object.assign(new Error(`${attempt.message} ${cleaned.message}`), {
+					code: cleaned.code,
+					causeCode: attempt.code || 'RESTART_FAILED',
+					attempts
+				});
+			throw Object.assign(new Error(attempt.message), {
+				code: attempt.code || 'RESTART_FAILED',
+				attempts
+			});
+		};
+
 		if (attempt1.record?.generation) rejectedGenerations.add(attempt1.record.generation);
 
 		if (maxAttempts < 2 || attempt1.nonRetryable || Date.now() >= totalDeadline) {
-			throw Object.assign(new Error(attempt1.message), {
-				code: attempt1.code || 'RESTART_FAILED',
-				attempts: 1
-			});
+			await throwFailedAttempt(attempt1, 1);
 		}
 
 		if (attempt1.record) {
@@ -1006,10 +1410,7 @@ export async function startServer({
 				build: attempt2.health.build
 			};
 		}
-		throw Object.assign(new Error(attempt2.message), {
-			code: attempt2.code || 'RESTART_FAILED',
-			attempts: 2
-		});
+		await throwFailedAttempt(attempt2, 2);
 	} finally {
 		if (release) await release();
 	}
@@ -1037,12 +1438,40 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 	validateStatePaths();
 	await fs.mkdir(paths.root, { recursive: true, mode: 0o700 });
 	await fs.mkdir(installation.logs, { recursive: true, mode: 0o700 });
-	const release = await acquireDirectoryLock(join(paths.root, 'controller.lock'), { attempts: 0 });
-	if (!release) throw new Error('Another supervisor owns this installation.');
 	let child,
 		closing = false,
-		operation = false;
-	const record = {
+		operation = false,
+		record = null,
+		finishFn = null;
+	const onSignal = () => {
+		closing = true;
+		if (record) record.status = 'stopped';
+		if (finishFn) void finishFn();
+	};
+	for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, onSignal);
+	const detachSignals = () => {
+		for (const signal of ['SIGINT', 'SIGTERM']) process.off(signal, onSignal);
+	};
+	let release;
+	try {
+		release = await acquireDirectoryLock(join(paths.root, 'controller.lock'), { attempts: 0 });
+	} catch (e) {
+		detachSignals();
+		throw e;
+	}
+	if (!release) {
+		detachSignals();
+		throw new Error('Another supervisor owns this installation.');
+	}
+	if (closing) {
+		try {
+			await release();
+		} finally {
+			detachSignals();
+		}
+		return;
+	}
+	record = {
 		format: 'saturday.server',
 		version: 1,
 		installation_id: installation.installation_id,
@@ -1058,7 +1487,13 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 		error: null,
 		error_code: null
 	};
-	const save = () => atomicJson(paths.record, record);
+	let saveChain = Promise.resolve();
+	const save = () => {
+		const snapshot = { ...record };
+		const next = saveChain.catch(() => {}).then(() => atomicJson(paths.record, snapshot));
+		saveChain = next;
+		return next;
+	};
 	const log = (value) => {
 		const path = join(installation.logs, 'server.log');
 		try {
@@ -1071,6 +1506,7 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 		}
 	};
 	async function launch({ strict = false, requiredLan } = {}) {
+		if (closing) throw new Error('Server startup stopped.');
 		const savedLan = readAccessSettings().allow_lan;
 		if (strict && requiredLan !== undefined && savedLan !== requiredLan)
 			throw Object.assign(
@@ -1082,12 +1518,14 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 		record.port = await freePort(record.port, record.allow_lan ? '0.0.0.0' : '127.0.0.1', {
 			strictPort: strict
 		});
+		if (closing) throw new Error('Server startup stopped.');
 		record.url = `http://127.0.0.1:${record.port}`;
 		record.status = 'starting';
 		record.child_pid = null;
 		record.error = null;
 		record.error_code = null;
 		await save();
+		if (closing) throw new Error('Server startup stopped.');
 		child = spawn(installation.node_path, [join(installation.code_root, 'scripts', 'web.mjs')], {
 			cwd: installation.code_root,
 			env: {
@@ -1120,14 +1558,23 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 			child.once('spawn', res);
 			child.once('error', rej);
 		});
+		if (closing) {
+			await halt();
+			throw new Error('Server startup stopped.');
+		}
 		record.child_pid = child.pid;
 		await save();
+		if (closing) {
+			await halt();
+			throw new Error('Server startup stopped.');
+		}
 		const deadline = Date.now() + 15000;
 		while (Date.now() < deadline) {
 			if (closing) throw new Error('Server startup stopped.');
 			if (child.exitCode !== null || child.signalCode)
 				throw new Error(record.error || 'Server exited during startup.');
 			if (await probe(record)) {
+				if (closing) throw new Error('Server startup stopped.');
 				record.status = 'running';
 				await save();
 				return;
@@ -1136,24 +1583,46 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 		}
 		throw new Error('Server startup timed out.');
 	}
+	let halting = null;
 	async function halt() {
-		if (!child || !child.pid || child.exitCode !== null || child.signalCode) {
+		if (halting) return halting;
+		const target = child;
+		if (!target || !target.pid || target.exitCode !== null || target.signalCode) {
 			record.child_pid = null;
 			return;
 		}
-		const stopped = new Promise((res) => child.once('exit', res));
-		child.kill('SIGTERM');
-		const timer = setTimeout(() => child?.kill('SIGKILL'), 8000);
-		await stopped;
-		clearTimeout(timer);
-		record.child_pid = null;
+		halting = (async () => {
+			const stopped = new Promise((res) => {
+				target.once('exit', res);
+				target.once('error', res);
+			});
+			try {
+				target.kill('SIGTERM');
+			} catch {
+				// Child may have already exited.
+			}
+			const timer = setTimeout(() => {
+				try {
+					target.kill('SIGKILL');
+				} catch {
+					// Best-effort forced termination.
+				}
+			}, 8000);
+			timer.unref?.();
+			await stopped;
+			clearTimeout(timer);
+			if (child === target) record.child_pid = null;
+		})().finally(() => {
+			halting = null;
+		});
+		return halting;
 	}
 	let pending;
 	const controller = createServer(async (request, response) => {
 		try {
 			if (
 				request.method !== 'POST' ||
-				!['/control', '/commit'].includes(request.url) ||
+				!['/control', '/commit', '/stop-for-update'].includes(request.url) ||
 				request.headers.authorization !== `Bearer ${record.token}`
 			) {
 				response.writeHead(403);
@@ -1172,6 +1641,107 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 				pending.run();
 				response.writeHead(202, { 'content-type': 'application/json' });
 				response.end(JSON.stringify({ accepted: true }));
+				return;
+			}
+			if (request.url === '/stop-for-update') {
+				if (operation) {
+					response.writeHead(409, { 'content-type': 'application/json' });
+					response.end(JSON.stringify({ error: 'A server operation is already running.' }));
+					return;
+				}
+				if (input.expectedGeneration && input.expectedGeneration !== record.generation) {
+					response.writeHead(409, { 'content-type': 'application/json' });
+					response.end(
+						JSON.stringify({
+							code: 'SERVER_GENERATION_MISMATCH',
+							error: 'Saturday server generation does not match.'
+						})
+					);
+					return;
+				}
+				const hasValidMaintenanceClaim = () => {
+					const maint = readMaintenanceRecord();
+					return Boolean(
+						maint &&
+						alive(maint.pid) &&
+						maint.installation_id === record.installation_id &&
+						typeof input.operationId === 'string' &&
+						input.operationId &&
+						maint.operation_id === input.operationId &&
+						tokensEqual(maint.token, input.token)
+					);
+				};
+				if (!hasValidMaintenanceClaim()) {
+					response.writeHead(409, { 'content-type': 'application/json' });
+					response.end(
+						JSON.stringify({
+							code: 'INVALID_MAINTENANCE_CLAIM',
+							error: 'Update stop requires the controller’s live maintenance claim.'
+						})
+					);
+					return;
+				}
+				// Controller retains sole ownership of maintenance.json; supervisor only stops its child.
+				const previous = { ...record };
+				try {
+					operation = true;
+					closing = true;
+					record.status = 'stopping';
+					await save();
+				} catch (e) {
+					if (!finishing) {
+						operation = false;
+						closing = false;
+						Object.assign(record, previous);
+					}
+					throw e;
+				}
+				if (!hasValidMaintenanceClaim()) {
+					if (!finishing) {
+						operation = false;
+						closing = false;
+						Object.assign(record, previous);
+						try {
+							await save();
+						} catch {
+							// Best-effort restore of previous record state.
+						}
+					}
+					if (!response.writableEnded && !response.destroyed) {
+						response.writeHead(409, { 'content-type': 'application/json' });
+						response.end(
+							JSON.stringify({
+								code: 'INVALID_MAINTENANCE_CLAIM',
+								error: 'Update stop maintenance claim expired before stop was accepted.'
+							})
+						);
+					}
+					return;
+				}
+				response.writeHead(202, {
+					'content-type': 'application/json',
+					'cache-control': 'no-store'
+				});
+				response.end(
+					JSON.stringify({
+						accepted: true,
+						operation: 'stop-for-update',
+						generation: record.generation,
+						installation_id: record.installation_id
+					})
+				);
+				setTimeout(async () => {
+					try {
+						await halt();
+						record.status = 'stopped';
+						await finish();
+					} catch (e) {
+						record.status = 'failed';
+						record.error = e.message;
+						record.error_code = e.code ?? null;
+						await finish();
+					}
+				}, 20);
 				return;
 			}
 			const action = input.operation;
@@ -1248,45 +1818,72 @@ export async function runSupervisor(port, { strictPort = false, expectedLan } = 
 	});
 	let finishing;
 	async function finish() {
-		if (finishing) return finishing;
+		if (finishing) {
+			await finishing;
+			if (child?.pid && child.exitCode === null && !child.signalCode) await halt();
+			return;
+		}
 		finishing = (async () => {
 			closing = true;
 			if (pending) {
 				clearTimeout(pending.timer);
 				pending = null;
 			}
-			await halt();
 			try {
-				await save();
-			} catch {
-				log('Server state could not be saved during shutdown. Check disk space and permissions.\n');
-			}
-			try {
-				await new Promise((res) => controller.close(res));
+				await halt();
+				try {
+					await save();
+				} catch {
+					log(
+						'Server state could not be saved during shutdown. Check disk space and permissions.\n'
+					);
+				}
+				if (controller.listening) {
+					controller.closeIdleConnections?.();
+					await new Promise((res) => controller.close(res));
+				}
 			} finally {
-				await release();
+				try {
+					await release();
+				} finally {
+					detachSignals();
+				}
 			}
 		})();
 		return finishing;
 	}
+	finishFn = finish;
 	try {
+		if (closing) {
+			await finish();
+			return;
+		}
 		await new Promise((res, rej) => {
 			controller.once('error', rej);
 			controller.listen(0, '127.0.0.1', res);
 		});
+		if (closing) {
+			if (controller.listening) {
+				controller.closeIdleConnections?.();
+				await new Promise((res) => controller.close(res));
+			}
+			await finish();
+			return;
+		}
 		record.control_port = controller.address().port;
 		await save();
-		for (const signal of ['SIGINT', 'SIGTERM'])
-			process.once(signal, () => {
-				record.status = 'stopped';
-				void finish();
-			});
+		if (closing) {
+			await finish();
+			return;
+		}
 		await launch({ strict: strictPort, requiredLan: expectedLan });
 	} catch (e) {
-		record.status = 'failed';
-		record.error = e.message;
-		record.error_code = e.code ?? null;
-		log(`${e.message}\n`);
+		if (!closing) {
+			record.status = 'failed';
+			record.error = e.message;
+			record.error_code = e.code ?? null;
+			log(`${e.message}\n`);
+		}
 		await finish();
 	}
 }

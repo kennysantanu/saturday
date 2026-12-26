@@ -296,6 +296,7 @@ function buildOperationView(operation) {
 		operation: operation.operation,
 		status: operation.status,
 		step: operation.step ?? '',
+		drain: operation.drain ?? null,
 		error: operation.error ?? null,
 		errorCode: operation.error_code ?? null,
 		warning: operation.warning ?? null,
@@ -607,7 +608,7 @@ export function readUpdateView(
 				state: 'ready',
 				tone: 'info',
 				title: operation.operation === 'repair' ? 'Repair complete' : 'Update ready',
-				reason: `Saturday is ready on ${readyDisplay}. Reconnect your assistant to load the new MCP code.`,
+				reason: `Saturday is ready on ${readyDisplay}. If your assistant did not reconnect automatically, use Reconnect Saturday, then verify with get_saturday_info.`,
 				step: operation.step ?? null,
 				target: readyBuild,
 				action: { kind: 'check', label: 'Check for updates' }
@@ -615,13 +616,25 @@ export function readUpdateView(
 		}
 		if (operation.status === 'failed') {
 			const title =
-				operation.error_code === 'MCP_CONNECTED'
-					? operation.error?.startsWith('Could not verify')
-						? 'Assistant connection unverified'
-						: 'Assistant still connected'
-					: operation.operation === 'update'
-						? 'Update failed'
-						: 'Installation operation failed';
+				operation.error_code === 'DRAIN_TIMEOUT'
+					? 'Active work did not finish in time'
+					: operation.error_code === 'OLD_RUNTIME_CONNECTED'
+						? 'Older assistant runtime connected'
+						: operation.error_code === 'UNMANAGED_WEB_RUNTIME'
+							? 'Unmanaged Saturday server running'
+							: operation.error_code === 'UNVERIFIED_RUNTIME'
+								? 'Assistant connection unverified'
+								: operation.error_code === 'RETIRE_FAILED'
+									? 'Assistant disconnect incomplete'
+									: operation.error_code === 'MCP_CONNECTED'
+										? operation.error?.startsWith('Could not verify')
+											? 'Assistant connection unverified'
+											: operation.error?.includes('role: web')
+												? 'Saturday web server still running'
+												: 'Assistant still connected'
+										: operation.operation === 'update'
+											? 'Update failed'
+											: 'Installation operation failed';
 			return {
 				...base,
 				state: 'failed',
@@ -791,7 +804,38 @@ export function readUpdateView(
 			action: { kind: 'server_restart', label: 'Go to Server settings', href: '#server' }
 		};
 	}
-	if (assistantConnection?.connected && !assistantConnection.verified) {
+	if (assistantConnection?.blockedKind === 'unmanaged_web') {
+		return {
+			...base,
+			state: 'blocked',
+			blockedReason: 'web_unmanaged',
+			tone: 'error',
+			title: assistantConnection.notice?.title || 'Unmanaged Saturday server running',
+			reason:
+				assistantConnection.notice?.message ||
+				'An unmanaged or extra Saturday web server is running. Stop it before updating.',
+			target: targetView,
+			action: { kind: 'check', label: 'Check again' }
+		};
+	}
+	if (assistantConnection?.blockedKind === 'old_runtime') {
+		return {
+			...base,
+			state: 'blocked',
+			blockedReason: 'assistant_old_runtime',
+			tone: 'error',
+			title: assistantConnection.notice?.title || 'Older assistant runtime connected',
+			reason:
+				assistantConnection.notice?.message ||
+				'An older Saturday assistant runtime is connected without cooperative update support. Quit the assistant app or disconnect Saturday, then check again.',
+			target: targetView,
+			action: { kind: 'check', label: 'Check again' }
+		};
+	}
+	if (
+		assistantConnection?.blockedKind === 'unverified' ||
+		(assistantConnection?.connected && !assistantConnection.verified)
+	) {
 		return {
 			...base,
 			state: 'blocked',
@@ -829,7 +873,7 @@ export function readUpdateView(
 					title: assistantConnection.notice?.title || 'Assistant connected',
 					message:
 						assistantConnection.notice?.message ||
-						'An assistant is connected to Saturday. Quit the assistant app or disconnect Saturday before the update finishes building. Saturday waits up to two minutes, then stops without changing anything.'
+						'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish, then disconnect your assistant automatically before updating. Use Reconnect Saturday afterward if your client does not reconnect automatically.'
 				}
 			: null;
 	return {

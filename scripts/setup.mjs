@@ -17,6 +17,7 @@ import {
 	acquireDirectoryLock,
 	ensureRecordedDirectories,
 	checkRecordedDirectories,
+	installManagedMcpEntry,
 	resolveNpmCli
 } from '../src/lib/server/installation.js';
 import { initializeAccessSettings } from '../src/lib/server/access-settings.js';
@@ -253,6 +254,9 @@ try {
 	const inconsistent = checkRecordedDirectories(config);
 	if (inconsistent.length)
 		throw new Error(`Installation paths are inconsistent: ${inconsistent.join('; ')}.`);
+	if (config.mode === 'managed' && process.env.SATURDAY_SETUP_STAGING !== '1') {
+		await installManagedMcpEntry({ ...config, descriptor_path: path });
+	}
 	config.requirements = {
 		node: JSON.parse(await fs.readFile(join(config.code_root, 'package.json'), 'utf8')).engines
 			.node,

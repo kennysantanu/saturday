@@ -5,7 +5,7 @@ import * as fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, dirname, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import {
@@ -14,17 +14,22 @@ import {
 	installationEnvironment,
 	atomicJson,
 	acquireDirectoryLock,
+	inspectDirectoryLock,
 	validateInstallation,
 	loginStartupStatus,
 	refreshLoginStartup,
 	createDesktopShortcut,
 	setLoginStartup,
 	removeDesktopShortcut,
+	removeManagedMcpEntry,
 	resolveNpmCli
 } from '../installation.js';
 import {
 	serverSummary,
+	readServerRecord,
+	probeDetails,
 	controlServer,
+	stopForUpdate,
 	startServer,
 	reserveStartLock,
 	claimInstallationMaintenance,
@@ -39,6 +44,7 @@ import {
 	branchError,
 	validateBranchRef,
 	PREVIOUS_BUILDS_RETAINED,
+	alive,
 	operationPaths,
 	readJson,
 	operationStatus,
@@ -51,6 +57,7 @@ import {
 	localCodeState,
 	hashFile
 } from './shared.js';
+import { inspectUpdatePreflightLeases, formatPreflightBlockError } from './queue.js';
 import { prepareRuntime, selectTarget, readUpdateView } from './update.js';
 import { resolveBranchCommit } from './branch.js';
 import {
@@ -206,6 +213,47 @@ async function dataRecovery(config, libraryRoot = config.code_root) {
 	}
 	return { database: database.path, files: archive.path, extensions: ext };
 }
+function safeTokensEqual(a, b) {
+	if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+	const bufA = Buffer.from(a, 'utf8');
+	const bufB = Buffer.from(b, 'utf8');
+	return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+async function readVerifiedQuietAck(
+	drainDir,
+	entry,
+	{ installationId, operationId, fenceToken, fencePid }
+) {
+	if (!drainDir || !entry?.instance_id || !Number.isSafeInteger(entry?.pid)) return false;
+	try {
+		const dirStat = await fs.lstat(drainDir);
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+	} catch {
+		return false;
+	}
+	const ackPath = join(drainDir, `${entry.instance_id}.json`);
+	try {
+		const stat = await fs.lstat(ackPath);
+		if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 8192) return false;
+		const ack = JSON.parse(await fs.readFile(ackPath, 'utf8'));
+		return Boolean(
+			ack &&
+			typeof ack === 'object' &&
+			!Array.isArray(ack) &&
+			ack.format === 'saturday.drain-ack' &&
+			ack.version === 1 &&
+			ack.installation_id === installationId &&
+			ack.operation_id === operationId &&
+			safeTokensEqual(ack.fence_token, fenceToken) &&
+			ack.fence_pid === fencePid &&
+			ack.pid === entry.pid &&
+			ack.instance_id === entry.instance_id &&
+			ack.state === 'quiet'
+		);
+	} catch {
+		return false;
+	}
+}
 async function assertClientsStopped(config, options = {}) {
 	const inspectionOptions =
 		options && typeof options === 'object'
@@ -216,27 +264,137 @@ async function assertClientsStopped(config, options = {}) {
 		(entry) => entry.status === 'genuine' || entry.status === 'legacy' || entry.status === 'unknown'
 	);
 	if (!blocking.length) return;
+	const webEntries = blocking.filter(
+		(entry) => (entry.status === 'genuine' || entry.status === 'legacy') && entry.role === 'web'
+	);
+	const mcpEntries = blocking.filter(
+		(entry) => (entry.status === 'genuine' || entry.status === 'legacy') && entry.role === 'mcp'
+	);
+	const untypedLegacy = blocking.filter((entry) => entry.status === 'legacy' && !entry.role);
 	const extra = blocking
 		.filter((entry) => entry.status === 'legacy' || entry.status === 'unknown')
 		.map(formatLeaseDiagnostic)
 		.join(' ');
-	throw Object.assign(
-		new Error(
-			'Stopped waiting for assistant disconnect. Quit the assistant app or disconnect Saturday, then retry.' +
-				(extra ? ` ${extra}` : '')
-		),
-		{ code: 'MCP_CONNECTED' }
+	let lead;
+	if (webEntries.length > 0 && mcpEntries.length === 0 && untypedLegacy.length === 0) {
+		const webPids = webEntries.map((entry) => entry.pid).join(', ');
+		lead = `A Saturday web runtime (role: web, PID ${webPids}) is still running. Stop that Saturday server, then retry.`;
+	} else if (webEntries.length > 0 && (mcpEntries.length > 0 || untypedLegacy.length > 0)) {
+		const mcpPids = [...mcpEntries, ...untypedLegacy].map((entry) => entry.pid).join(', ');
+		const webPids = webEntries.map((entry) => entry.pid).join(', ');
+		lead = `Stopped waiting for assistant disconnect (role: mcp, PID ${mcpPids}) and web runtime stop (role: web, PID ${webPids}). Quit the assistant app and stop the Saturday server, then retry.`;
+	} else if (mcpEntries.length > 0 || untypedLegacy.length > 0) {
+		const mcpPids = [...mcpEntries, ...untypedLegacy].map((entry) => entry.pid).join(', ');
+		lead = `Stopped waiting for assistant disconnect (role: mcp, PID ${mcpPids}). Quit the assistant app or disconnect Saturday, then retry.`;
+	} else {
+		lead =
+			'Could not verify whether Saturday processes stopped (unverified process lease). Resolve the lease below, then retry.';
+	}
+	throw Object.assign(new Error(`${lead}${extra ? ` ${extra}` : ''}`), { code: 'MCP_CONNECTED' });
+}
+function isTransientProbeReason(reason) {
+	return (
+		reason === 'probe_timeout' ||
+		reason === 'truncated_response' ||
+		reason === 'web_health_unavailable' ||
+		(typeof reason === 'string' && reason.startsWith('probe_error:'))
 	);
 }
-async function waitForClientsStopped(config, wait) {
-	const deadline = Date.now() + (wait ? 120000 : 0);
-	for (;;) {
-		try {
-			return await assertClientsStopped(config);
-		} catch (error) {
-			if (error.code !== 'MCP_CONNECTED' || Date.now() >= deadline) throw error;
-			await pause(250);
+function partitionTransientPreflight(preflight, verifiedMcp, verifiedWeb) {
+	const hardUnknown = [];
+	const transientMcp = [];
+	let transientWebPending = false;
+	for (const entry of preflight.unknown) {
+		const key = entry.pid && entry.instance_id ? `${entry.pid}:${entry.instance_id}` : null;
+		if (key && verifiedMcp.has(key) && isTransientProbeReason(entry.reason)) {
+			transientMcp.push(verifiedMcp.get(key));
+		} else if (
+			verifiedWeb &&
+			entry.pid === verifiedWeb.pid &&
+			entry.instance_id === verifiedWeb.instance_id &&
+			isTransientProbeReason(entry.reason)
+		) {
+			transientWebPending = true;
+		} else {
+			hardUnknown.push(entry);
 		}
+	}
+	const hardBlocking = [
+		...preflight.legacy,
+		...preflight.oldMcp,
+		...hardUnknown,
+		...preflight.unmanagedWeb
+	];
+	const blockedKind =
+		preflight.unmanagedWeb.length > 0
+			? 'unmanaged_web'
+			: preflight.oldMcp.length > 0 || preflight.legacy.length > 0
+				? 'old_runtime'
+				: hardUnknown.length > 0
+					? 'unverified'
+					: null;
+	return {
+		hardOk: hardBlocking.length === 0,
+		hardPreflight: {
+			...preflight,
+			unknown: hardUnknown,
+			blocking: hardBlocking,
+			blockedKind
+		},
+		transientMcp,
+		transientWebPending
+	};
+}
+async function isSameInstallationHealthStopped(config, port) {
+	if (!port) return true;
+	try {
+		const response = await fetch(`http://127.0.0.1:${port}/health`, {
+			signal: AbortSignal.timeout(400)
+		});
+		if (response.ok) {
+			const h = await response.json().catch(() => null);
+			if (h?.app === 'saturday' && h?.installation_id === config.installation_id) {
+				return false;
+			}
+		}
+	} catch {
+		// Listener closed as expected.
+	}
+	return true;
+}
+async function waitForWebStopped(config, { supervisorPid, childPid, port, timeoutMs = 15000 }) {
+	const deadline = Date.now() + timeoutMs;
+	const paths = serverPaths();
+	const controllerLock = join(paths.root, 'controller.lock');
+	while (Date.now() < deadline) {
+		const supAlive = Boolean(supervisorPid && alive(supervisorPid));
+		const webAlive = Boolean(childPid && alive(childPid));
+		const summary = serverSummary();
+		const lockClear = inspectDirectoryLock(controllerLock).clear;
+		const healthStopped =
+			!supAlive && !webAlive && !summary.managed && lockClear
+				? await isSameInstallationHealthStopped(config, port)
+				: false;
+		if (!supAlive && !webAlive && !summary.managed && lockClear && healthStopped) {
+			try {
+				await assertClientsStopped(config);
+				return;
+			} catch {
+				// Wait for web lease file cleanup to finish within the stop deadline.
+			}
+		}
+		await pause(100);
+	}
+	await assertClientsStopped(config);
+	const finalHealthStopped = await isSameInstallationHealthStopped(config, port);
+	if (
+		(supervisorPid && alive(supervisorPid)) ||
+		(childPid && alive(childPid)) ||
+		serverSummary().managed ||
+		!inspectDirectoryLock(controllerLock).clear ||
+		!finalHealthStopped
+	) {
+		throw new Error('The UI has not stopped cleanly. Inspect server logs before retrying.');
 	}
 }
 async function assertSourcePublicationSafe(config, candidate) {
@@ -298,7 +456,7 @@ async function publish(
 	target,
 	journal,
 	writeJournal,
-	{ renameFn = fs.rename } = {}
+	{ renameFn = fs.rename, onBeforeFirstRename } = {}
 ) {
 	const buildDirty = target.local_source ? (target.dirty ?? null) : target.commit ? false : null;
 	const clearsData = Boolean(config.data_deleted || journal.reset_data);
@@ -340,6 +498,7 @@ async function publish(
 		journal.next = next;
 		journal.phase = 'prepared';
 		await writeJournal();
+		if (onBeforeFirstRename) await onBeforeFirstRename(journal);
 		if (existsSync(config.code_root)) {
 			await renameFn(config.code_root, previous);
 			// Retention orders previous builds by when they were replaced.
@@ -357,6 +516,7 @@ async function publish(
 		journal.previous_head = await command('git', ['rev-parse', 'HEAD'], { cwd: config.code_root });
 		journal.phase = 'prepared';
 		await writeJournal();
+		if (onBeforeFirstRename) await onBeforeFirstRename(journal);
 		if (!journal.source_repair) {
 			await command(
 				'git',
@@ -510,12 +670,21 @@ export async function executeOperation(
 		onRun,
 		onBeforePublish,
 		onAfterPublish,
+		onAfterFenceClaim,
+		onAfterCommitExit,
+		onBeforeBackup,
+		onBeforePromotePersistent,
 		onRemoveRoot,
 		onJournalWrite,
 		getLoginStartupStatus = loginStartupStatus,
 		startServerFn = startServer,
+		stopForUpdateFn = stopForUpdate,
 		reserveStartLockFn = reserveStartLock,
-		renameFn = fs.rename
+		renameFn = fs.rename,
+		drainTimeoutMs = 120000,
+		retireTimeoutMs = 15000,
+		stopTimeoutMs = 15000,
+		preflightOptions = {}
 	} = {}
 ) {
 	const paths = operationPaths();
@@ -526,13 +695,27 @@ export async function executeOperation(
 		throw new Error('The queued operation no longer matches this installation.');
 	}
 	let config = state.config,
-		admission,
+		admission = null,
+		updateClaim = null,
 		startLock = null,
 		wasRunning = false,
 		published = false,
 		target = state.selected?.target ?? null,
 		journal = readJson(paths.journal),
 		buffer = '';
+	const releaseMaintenanceClaim = async () => {
+		if (updateClaim) {
+			const c = updateClaim;
+			updateClaim = null;
+			await c.release();
+		}
+		if (admission) {
+			const a = admission;
+			admission = null;
+			await a();
+		}
+		delete process.env.SATURDAY_MAINTENANCE_TOKEN;
+	};
 	const saveState = async () => {
 		state.revision = (Number.isSafeInteger(state.revision) ? state.revision : 1) + 1;
 		await atomicJson(paths.status, state);
@@ -803,6 +986,11 @@ export async function executeOperation(
 			} catch (e) {
 				issues.push(e.message);
 			}
+			try {
+				await removeManagedMcpEntry(config);
+			} catch (e) {
+				issues.push(e.message);
+			}
 			// A failed startup removal must not leave a registration pointing at deleted code.
 			if (issues.length)
 				throw new Error(
@@ -856,6 +1044,7 @@ export async function executeOperation(
 			const clearsData = Boolean(isBranchSwitch || config.data_deleted);
 			const selected = state.selected;
 			target = selected?.target;
+			let preStagePreflight = null;
 			if (isBranchSwitch) {
 				validateResetOwnership(config);
 				try {
@@ -892,6 +1081,11 @@ export async function executeOperation(
 				const current = await localCodeState(config);
 				if (current.dirty || current.fingerprint !== selected.local.fingerprint)
 					throw new Error('Installed source changed after the check. Preserve it and check again.');
+				const preflightBeforeStage = await inspectUpdatePreflightLeases(config, preflightOptions);
+				if (!preflightBeforeStage.ok) {
+					throw formatPreflightBlockError(preflightBeforeStage);
+				}
+				preStagePreflight = preflightBeforeStage;
 				const fresh = await resolveTarget(config);
 				if (
 					fresh.commit !== target.commit ||
@@ -996,32 +1190,279 @@ export async function executeOperation(
 				(await localCodeState(config)).fingerprint !== selected.local.fingerprint
 			)
 				throw new Error('Source changed while staging; publication stopped.');
-			await update('waiting_for_disconnect', 'Stopping UI; waiting for assistant disconnect');
 			startLock = await reserveStartLockFn();
-			const liveServer = serverSummary();
-			if (liveServer.managed) {
-				if (state.operation === 'update' && !isBranchSwitch) {
+			const isOrdinaryUpdate = state.operation === 'update' && !isBranchSwitch;
+			let controllerMaintenance = null;
+			if (isOrdinaryUpdate) {
+				const liveServer = serverSummary();
+				if (liveServer.managed) {
 					const savedAllowLan = Boolean(readAccessSettings().allow_lan);
 					if (savedAllowLan !== Boolean(liveServer.allow_lan))
 						throw branchError(
 							'LAN_RESTART_REQUIRED',
 							'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
 						);
+					state.original_endpoint = {
+						port: liveServer.port,
+						allowLan: Boolean(liveServer.allow_lan),
+						generation: liveServer.generation
+					};
+					await saveState();
 				}
-				state.original_endpoint = {
-					port: liveServer.port,
-					allowLan: Boolean(liveServer.allow_lan),
-					generation: liveServer.generation
+				const expectedGen = state.original_endpoint?.generation ?? null;
+				const drainDeadline = Date.now() + drainTimeoutMs;
+				updateClaim = await claimInstallationMaintenance({
+					persistent: false,
+					operationId: id,
+					drainDeadline
+				});
+				process.env.SATURDAY_MAINTENANCE_TOKEN = updateClaim.token;
+				if (onAfterFenceClaim) await onAfterFenceClaim({ claim: updateClaim, state });
+
+				const assertExpectedGeneration = () => {
+					if (!expectedGen) return;
+					const latestServer = serverSummary();
+					if (latestServer.managed && latestServer.generation !== expectedGen) {
+						throw branchError(
+							'SERVER_GENERATION_MISMATCH',
+							'Saturday restarted while staging the update. Check status and retry.'
+						);
+					}
 				};
-				await saveState();
+				assertExpectedGeneration();
+				const verifiedMcp = new Map();
+				for (const entry of preStagePreflight?.capableMcp ?? []) {
+					verifiedMcp.set(`${entry.pid}:${entry.instance_id}`, entry);
+				}
+				let verifiedWeb = preStagePreflight?.expectedWeb
+					? {
+							pid: preStagePreflight.expectedWeb.pid,
+							instance_id: preStagePreflight.expectedWeb.instance_id,
+							server_generation: preStagePreflight.expectedWeb.server_generation
+						}
+					: null;
+				const fencedPreflight = await inspectUpdatePreflightLeases(config, preflightOptions);
+				for (const entry of fencedPreflight.capableMcp) {
+					verifiedMcp.set(`${entry.pid}:${entry.instance_id}`, entry);
+				}
+				if (fencedPreflight.expectedWeb) {
+					verifiedWeb = {
+						pid: fencedPreflight.expectedWeb.pid,
+						instance_id: fencedPreflight.expectedWeb.instance_id,
+						server_generation: fencedPreflight.expectedWeb.server_generation
+					};
+				}
+				const {
+					hardOk: fencedHardOk,
+					hardPreflight: fencedHardPreflight,
+					transientMcp: fencedTransientMcp
+				} = partitionTransientPreflight(fencedPreflight, verifiedMcp, verifiedWeb);
+				if (!fencedHardOk) {
+					throw formatPreflightBlockError(fencedHardPreflight);
+				}
+
+				const initialMcpTotal = fencedPreflight.capableMcp.length + fencedTransientMcp.length;
+				const initialStep = initialMcpTotal
+					? `Waiting for active work and connected assistants to finish (0/${initialMcpTotal} quiet)`
+					: 'Waiting for active web and backup work to finish';
+				await update('waiting_for_disconnect', initialStep, {
+					drain: {
+						phase: 'draining',
+						quiet: 0,
+						total: initialMcpTotal,
+						web_busy: false,
+						backup_busy: false
+					}
+				});
+
+				let lastProgressStep = initialStep;
+				const quietResult = await updateClaim.waitForQuiet({
+					checkQuiet: async ({ drainDir, token: fenceToken }) => {
+						assertExpectedGeneration();
+						const fresh = await inspectUpdatePreflightLeases(config, preflightOptions);
+						for (const entry of fresh.capableMcp) {
+							verifiedMcp.set(`${entry.pid}:${entry.instance_id}`, entry);
+						}
+						if (fresh.expectedWeb) {
+							verifiedWeb = {
+								pid: fresh.expectedWeb.pid,
+								instance_id: fresh.expectedWeb.instance_id,
+								server_generation: fresh.expectedWeb.server_generation
+							};
+						}
+						const { hardOk, hardPreflight, transientMcp, transientWebPending } =
+							partitionTransientPreflight(fresh, verifiedMcp, verifiedWeb);
+						if (!hardOk) {
+							throw formatPreflightBlockError(hardPreflight);
+						}
+						const busyMcpPids = [];
+						let quietCount = 0;
+						for (const entry of fresh.capableMcp) {
+							const acked = await readVerifiedQuietAck(drainDir, entry, {
+								installationId: config.installation_id,
+								operationId: id,
+								fenceToken,
+								fencePid: process.pid
+							});
+							if (acked) quietCount += 1;
+							else busyMcpPids.push(entry.pid);
+						}
+						for (const entry of transientMcp) {
+							if (!busyMcpPids.includes(entry.pid)) busyMcpPids.push(entry.pid);
+						}
+						const busyParts = [];
+						if (busyMcpPids.length > 0) {
+							busyParts.push(
+								`connected assistant runtime${busyMcpPids.length > 1 ? 's' : ''} (PID ${busyMcpPids.join(', ')})`
+							);
+						}
+						if (transientWebPending) {
+							busyParts.push('Saturday web server health verification');
+						}
+						return {
+							quiet: busyMcpPids.length === 0 && !transientWebPending,
+							capableMcp: fresh.capableMcp,
+							expectedWeb: fresh.expectedWeb,
+							quietCount,
+							totalMcp: fresh.capableMcp.length + transientMcp.length,
+							busyMcpPids,
+							busySummary: busyParts.length > 0 ? busyParts.join(' and ') : null
+						};
+					},
+					onProgress: async ({ liveActivityPids, backupBusy, checkResult }) => {
+						const parts = [];
+						if (checkResult?.totalMcp > 0) {
+							parts.push(`assistants ${checkResult.quietCount}/${checkResult.totalMcp} quiet`);
+						}
+						if (liveActivityPids.length > 0) parts.push('in-flight web work');
+						if (backupBusy) parts.push('active backup');
+						const nextStep = parts.length
+							? `Waiting for active work to finish (${parts.join(', ')})`
+							: 'Waiting for active work to finish';
+						if (nextStep !== lastProgressStep) {
+							lastProgressStep = nextStep;
+							await update('waiting_for_disconnect', nextStep, {
+								drain: {
+									phase: 'draining',
+									quiet: checkResult?.quietCount ?? 0,
+									total: checkResult?.totalMcp ?? 0,
+									web_busy: liveActivityPids.length > 0,
+									backup_busy: Boolean(backupBusy)
+								}
+							});
+						}
+					}
+				});
+
+				// Retire all verified MCP runtimes under the non-persistent fence.
+				const retireTargets = (quietResult.capableMcp || []).map(({ pid, instance_id }) => ({
+					pid,
+					instance_id
+				}));
+				if (retireTargets.length > 0) {
+					state.reconnect_required = true;
+					await update(
+						'waiting_for_disconnect',
+						`Disconnecting ${retireTargets.length} connected assistant${retireTargets.length === 1 ? '' : 's'} before backup`,
+						{
+							drain: {
+								phase: 'retiring',
+								total: retireTargets.length,
+								remaining: retireTargets.length
+							}
+						}
+					);
+				}
+				await updateClaim.commitExit(retireTargets);
+				if (onAfterCommitExit) {
+					await onAfterCommitExit({ claim: updateClaim, retireTargets, state });
+				}
+				if (retireTargets.length > 0) {
+					const retireDeadline = Date.now() + retireTimeoutMs;
+					for (;;) {
+						const check = await inspectUpdatePreflightLeases(config, preflightOptions);
+						const { hardOk, hardPreflight, transientMcp, transientWebPending } =
+							partitionTransientPreflight(check, verifiedMcp, verifiedWeb);
+						if (!hardOk) {
+							state.reconnect_required = true;
+							const blockErr = formatPreflightBlockError(hardPreflight);
+							throw branchError(
+								'RETIRE_FAILED',
+								`${blockErr.message} Update stopped before changing Saturday; some assistant connectors may need Reconnect Saturday.`
+							);
+						}
+						const remainingMcp = [...check.capableMcp, ...transientMcp];
+						if (remainingMcp.length === 0 && !transientWebPending) break;
+						if (Date.now() >= retireDeadline) {
+							state.reconnect_required = true;
+							if (remainingMcp.length > 0) {
+								const pids = remainingMcp.map((entry) => entry.pid).join(', ');
+								throw branchError(
+									'RETIRE_FAILED',
+									`Connected assistant runtimes did not finish exiting in time (PID ${pids}). Update stopped before changing Saturday; some assistant connectors may need Reconnect Saturday.`
+								);
+							}
+							throw branchError(
+								'RETIRE_FAILED',
+								'Could not verify Saturday web server health after assistant disconnect. Update stopped before changing Saturday; some assistant connectors may need Reconnect Saturday.'
+							);
+						}
+						await pause(100);
+					}
+				}
+
+				// Stop the owned web server under the controller's live claim token.
+				assertExpectedGeneration();
+				const serverBeforeStop = serverSummary();
+				if (serverBeforeStop.managed) {
+					wasRunning = true;
+					await update('waiting_for_disconnect', 'Stopping Saturday web server before backup', {
+						drain: { phase: 'stopping_web' }
+					});
+					const stopResult = await stopForUpdateFn({
+						operationId: id,
+						expectedGeneration: expectedGen,
+						token: updateClaim.token
+					});
+					if (stopResult?.managed === false) {
+						wasRunning = false;
+						await assertClientsStopped(config);
+					} else {
+						await waitForWebStopped(config, {
+							supervisorPid: stopResult?.pid ?? serverBeforeStop.pid,
+							childPid: stopResult?.child_pid ?? serverBeforeStop.child_pid,
+							port: state.original_endpoint?.port ?? serverBeforeStop.port,
+							timeoutMs: stopTimeoutMs
+						});
+					}
+				} else {
+					wasRunning = false;
+					await assertClientsStopped(config);
+				}
+				controllerMaintenance = readJson(serverPaths().maintenance);
+			} else {
+				// Strict gate for branch switch and standalone repair (no cooperative drain).
+				await update('waiting_for_disconnect', 'Stopping UI; verifying all runtimes are stopped');
+				const liveServer = serverSummary();
+				if (liveServer.managed) {
+					state.original_endpoint = {
+						port: liveServer.port,
+						allowLan: Boolean(liveServer.allow_lan),
+						generation: liveServer.generation
+					};
+					await saveState();
+				}
+				wasRunning = await stopOwnedServer();
+				await assertClientsStopped(config);
+				admission = await claimInstallationMaintenance({ persistent: true });
+				controllerMaintenance = readJson(serverPaths().maintenance);
+				process.env.SATURDAY_MAINTENANCE_TOKEN = controllerMaintenance.token;
+				await assertClientsStopped(config);
 			}
-			wasRunning = await stopOwnedServer();
-			await waitForClientsStopped(config, state.wait_for_disconnect);
-			admission = await claimInstallationMaintenance({ persistent: true });
-			const controllerMaintenance = readJson(serverPaths().maintenance);
-			process.env.SATURDAY_MAINTENANCE_TOKEN = controllerMaintenance.token;
-			await assertClientsStopped(config);
-			await update('backing_up', 'Capturing verified database, files and extension recovery');
+			if (onBeforeBackup) await onBeforeBackup({ claim: updateClaim, state });
+			await update('backing_up', 'Capturing verified database, files and extension recovery', {
+				drain: null
+			});
 			state.recovery = clearsData
 				? null
 				: await dataRecovery(config, existsSync(config.code_root) ? config.code_root : app);
@@ -1080,7 +1521,21 @@ export async function executeOperation(
 			};
 			if (onBeforePublish) await onBeforePublish(journal, config);
 			const previous = join(paths.root, `previous-${id}`);
-			config = await publish(config, app, previous, target, journal, writeJournal, { renameFn });
+			config = await publish(config, app, previous, target, journal, writeJournal, {
+				renameFn,
+				onBeforeFirstRename: updateClaim
+					? async (preparedJournal) => {
+							if (onBeforePromotePersistent) {
+								await onBeforePromotePersistent({
+									claim: updateClaim,
+									journal: preparedJournal,
+									state
+								});
+							}
+							await updateClaim.promotePersistent();
+						}
+					: undefined
+			});
 			published = true;
 			if (onAfterPublish) await onAfterPublish(journal, config);
 			await completePublicationReset(journal, writeJournal, { onRemoveRoot });
@@ -1109,11 +1564,7 @@ export async function executeOperation(
 		state.configuration_changed = journal?.config?.node_path !== config.node_path;
 		await saveState();
 		await markCheckConsumed(paths, state.check_id, state.id);
-		if (admission) {
-			await admission();
-			admission = null;
-		}
-		delete process.env.SATURDAY_MAINTENANCE_TOKEN;
+		await releaseMaintenanceClaim();
 		await fs.rm(paths.journal, { force: true });
 		const work = join(paths.root, `work-${state.id}`);
 		try {
@@ -1197,7 +1648,7 @@ export async function executeOperation(
 		}
 		await update(
 			'complete',
-			'Installation ready; reconnect your assistant to load the new MCP code',
+			'Installation ready; use Reconnect Saturday if your assistant did not reconnect automatically',
 			{ completed_at: new Date().toISOString(), reconnect_required: true }
 		);
 	} catch (e) {
@@ -1254,40 +1705,115 @@ export async function executeOperation(
 			} catch {
 				/* Pruned by the next operation. */
 			}
-			if (admission) {
-				await admission();
-				admission = null;
-			}
-			delete process.env.SATURDAY_MAINTENANCE_TOKEN;
+			await releaseMaintenanceClaim();
 			// Restart and verify the unchanged build on the original endpoint using the held reservation.
 			if (wasRunning)
 				try {
 					const previousBuild = state.previous_build ?? buildSnapshot(config);
-					const restartOpts = state.original_endpoint
+					const currentServer = serverSummary();
+					if (currentServer.managed && currentServer.status === 'stopping') {
+						await waitForWebStopped(config, {
+							supervisorPid: currentServer.pid,
+							childPid: currentServer.child_pid,
+							port: state.original_endpoint?.port ?? currentServer.port,
+							timeoutMs: stopTimeoutMs
+						}).catch(() => {});
+					}
+					let stillHealthyOriginal = false;
+					const rollbackEndpoint = state.original_endpoint
 						? {
-								requiredEndpoint: state.original_endpoint,
-								expectedBuild: previousBuild,
-								strictPort: true,
-								heldStartLock: startLock,
-								retryOnce: true
+								port: state.original_endpoint.port,
+								allowLan: Boolean(
+									state.original_endpoint.allowLan ?? state.original_endpoint.allow_lan
+								)
 							}
-						: startLock
-							? { heldStartLock: startLock }
-							: {};
-					const restarted = await startServerFn(restartOpts);
-					state.url = restarted.url;
-					state.readiness = {
-						verified: true,
-						restored_previous: true,
-						url: restarted.url,
-						port: restarted.port ?? state.original_endpoint?.port ?? null,
-						allowLan: Boolean(restarted.allow_lan ?? state.original_endpoint?.allowLan ?? false),
-						generation: restarted.generation ?? null,
-						build_id: restarted.build?.id ?? previousBuild?.id ?? null,
-						commit: restarted.build?.commit ?? previousBuild?.commit ?? null,
-						checked_at: new Date().toISOString(),
-						attempts: restarted.attempts ?? 1
-					};
+						: null;
+					const afterWait = serverSummary();
+					if (
+						afterWait.managed &&
+						afterWait.status === 'running' &&
+						state.original_endpoint &&
+						afterWait.generation === state.original_endpoint.generation
+					) {
+						const probeDeadline = Date.now() + Math.min(stopTimeoutMs, 5000);
+						while (Date.now() < probeDeadline) {
+							const latestServer = serverSummary();
+							if (latestServer.managed && latestServer.status === 'stopping') {
+								await waitForWebStopped(config, {
+									supervisorPid: latestServer.pid,
+									childPid: latestServer.child_pid,
+									port: state.original_endpoint.port ?? latestServer.port,
+									timeoutMs: stopTimeoutMs
+								}).catch(() => {});
+								break;
+							}
+							if (
+								!latestServer.managed ||
+								latestServer.status !== 'running' ||
+								latestServer.generation !== state.original_endpoint.generation
+							) {
+								break;
+							}
+							try {
+								const existingRecord = readServerRecord();
+								const detail = await probeDetails(existingRecord, {
+									requiredEndpoint: rollbackEndpoint,
+									expectedBuild: previousBuild
+								});
+								if (detail.ok) {
+									stillHealthyOriginal = true;
+									state.url = latestServer.url;
+									state.readiness = {
+										verified: true,
+										restored_previous: true,
+										url: latestServer.url,
+										port: latestServer.port ?? state.original_endpoint.port ?? null,
+										allowLan: Boolean(
+											latestServer.allow_lan ?? state.original_endpoint.allowLan ?? false
+										),
+										generation: latestServer.generation ?? null,
+										build_id: detail.health?.build?.id ?? previousBuild?.id ?? null,
+										commit: detail.health?.build?.commit ?? previousBuild?.commit ?? null,
+										checked_at: new Date().toISOString(),
+										attempts: 0
+									};
+									break;
+								}
+								if (detail.fatal) break;
+							} catch {
+								// Record may be mid-write; retry until probeDeadline.
+							}
+							if (Date.now() >= probeDeadline) break;
+							await pause(150);
+						}
+					}
+					if (!stillHealthyOriginal) {
+						const restartOpts = rollbackEndpoint
+							? {
+									requiredEndpoint: rollbackEndpoint,
+									expectedBuild: previousBuild,
+									strictPort: true,
+									heldStartLock: startLock,
+									retryOnce: true
+								}
+							: startLock
+								? { heldStartLock: startLock }
+								: {};
+						const restarted = await startServerFn(restartOpts);
+						state.url = restarted.url;
+						state.readiness = {
+							verified: true,
+							restored_previous: true,
+							url: restarted.url,
+							port: restarted.port ?? state.original_endpoint?.port ?? null,
+							allowLan: Boolean(restarted.allow_lan ?? state.original_endpoint?.allowLan ?? false),
+							generation: restarted.generation ?? null,
+							build_id: restarted.build?.id ?? previousBuild?.id ?? null,
+							commit: restarted.build?.commit ?? previousBuild?.commit ?? null,
+							checked_at: new Date().toISOString(),
+							attempts: restarted.attempts ?? 1
+						};
+					}
 				} catch (restart) {
 					state.url = null;
 					state.readiness = {
@@ -1312,9 +1838,12 @@ export async function executeOperation(
 		});
 	} finally {
 		await logWrite;
-		if (admission && state.status === 'complete') {
-			await admission();
-			delete process.env.SATURDAY_MAINTENANCE_TOKEN;
+		if ((admission || updateClaim) && state.status === 'complete') {
+			try {
+				await releaseMaintenanceClaim();
+			} catch {
+				// Best-effort cleanup when uninstall removed data_root.
+			}
 		}
 		if (startLock) {
 			try {
