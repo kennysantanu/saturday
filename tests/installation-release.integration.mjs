@@ -67,6 +67,7 @@ test(
 						data.saturday.lan_api = version === '0.1.5' ? 0 : 1;
 						data.saturday.access_api = version === '0.1.6' ? 0 : 1;
 						data.saturday.strict_port_api = 1;
+						data.saturday.mcp_launcher_api = 1;
 					}
 					if (version === '0.1.3' && file === 'package.json')
 						data.scripts.build = 'node -e "process.exit(19)"';

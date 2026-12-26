@@ -59,8 +59,14 @@
 							>{data.configuration}</code
 						></pre>
 					<p class="meta-text text-muted-foreground">
-						This configuration points at the same database path shown under Storage. It includes
-						absolute paths for the current project and Node installation.
+						{#if data.installation?.mode === 'managed'}
+							This configuration launches the managed MCP launcher beside
+							<code>installation.json</code> using the pinned Node executable, so mutable storage and
+							runtime paths stay in the descriptor and your connection survives ordinary updates.
+						{:else}
+							This configuration points at the same database path shown under Storage. It includes
+							absolute paths for the current project and Node installation.
+						{/if}
 					</p>
 				</div>
 			</details>
@@ -99,12 +105,12 @@
 				</li>
 				<li>
 					Preserve other server entries. For managed installations updated from an earlier release,
-					refresh your client configuration once so it points at the managed MCP entry beside
-					<code>installation.json</code> (with <code>--replace --confirm</code> for JSON clients).
-					Use
-					<strong>Reconnect Saturday</strong>
-					after updates when your client requires manual reconnect, then ask for
-					<code>get_saturday_info</code> and compare the identities below.
+					refresh your client configuration once so it points at the persistent managed launcher
+					beside <code>installation.json</code> (with <code>--replace --confirm</code> for JSON
+					clients). Once configured, ordinary updates keep the connection open and resume on the new
+					build automatically; use <strong>Reconnect Saturday</strong> if your client uses a direct
+					connection or disconnected, then ask for <code>get_saturday_info</code> and compare the identities
+					below.
 				</li>
 			</ol>
 		</details>

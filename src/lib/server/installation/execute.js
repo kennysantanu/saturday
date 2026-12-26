@@ -21,6 +21,8 @@ import {
 	createDesktopShortcut,
 	setLoginStartup,
 	removeDesktopShortcut,
+	managedMcpEntryPath,
+	verifyManagedMcpEntryOwnership,
 	removeManagedMcpEntry,
 	resolveNpmCli
 } from '../installation.js';
@@ -613,6 +615,7 @@ async function finishPublication(
 				cwd: config.code_root,
 				env: {
 					...process.env,
+					SATURDAY_ALLOW_LAUNCHER_CONFLICT: '1',
 					...(liveSetupPath
 						? {
 								SATURDAY_LIVE_SETUP_IDENTITY_PATH: liveSetupPath,
@@ -681,6 +684,8 @@ export async function executeOperation(
 		stopForUpdateFn = stopForUpdate,
 		reserveStartLockFn = reserveStartLock,
 		renameFn = fs.rename,
+		rmFn = fs.rm,
+		uninstallRetryDelaysMs = [100, 200, 400, 600, 800],
 		drainTimeoutMs = 120000,
 		retireTimeoutMs = 15000,
 		stopTimeoutMs = 15000,
@@ -976,6 +981,7 @@ export async function executeOperation(
 			process.env.SATURDAY_MAINTENANCE_TOKEN = readJson(serverPaths().maintenance).token;
 			await update('removing', 'Removing owned application and integrations');
 			const issues = [];
+			let launcherCheck = { exists: false, owned: false, path: null };
 			try {
 				await setLoginStartup(false);
 			} catch (e) {
@@ -987,15 +993,24 @@ export async function executeOperation(
 				issues.push(e.message);
 			}
 			try {
-				await removeManagedMcpEntry(config);
+				launcherCheck = verifyManagedMcpEntryOwnership(config);
 			} catch (e) {
-				issues.push(e.message);
+				if (e?.code === 'MCP_LAUNCHER_CONFLICT') {
+					const entryPath = managedMcpEntryPath(config);
+					issues.push(
+						`${e.message} Review, move, or remove ${entryPath || 'mcp-entry.mjs'} manually, then retry Uninstall.`
+					);
+				} else {
+					issues.push(e.message);
+				}
 			}
-			// A failed startup removal must not leave a registration pointing at deleted code.
-			if (issues.length)
+			// A failed startup or launcher ownership check must not leave a registration pointing at deleted code.
+			if (issues.length) {
+				const joined = issues.join(' ').replace(/\.+$/, '');
 				throw new Error(
-					`Integration cleanup incomplete: ${issues.join(' ')}. Owned code/data retained; retry repair/removal.`
+					`Integration cleanup incomplete: ${joined}. Owned code/data retained; retry repair/removal.`
 				);
+			}
 			if (state.delete_data) {
 				for (const name of await fs.readdir(paths.root)) {
 					if (
@@ -1005,17 +1020,60 @@ export async function executeOperation(
 						targets.push(join(paths.root, name));
 				}
 			}
+			const allTargets = [
+				...(launcherCheck.exists && launcherCheck.path ? [launcherCheck.path] : []),
+				...targets
+			];
+			// Publish the uninstall tombstone before unlinking the launcher or owned targets so any racing launcher exits.
 			config.uninstalled = true;
 			config.uninstall = {
 				status: 'removing',
 				delete_data: state.delete_data,
-				targets,
+				targets: allTargets,
 				removed: []
 			};
 			await atomicJson(config.descriptor_path, config);
+
+			const isSharingViolation = (err) =>
+				Boolean(err && ['EBUSY', 'EPERM', 'EACCES'].includes(err.code));
+			const removeWithSharingRetry = async (targetPath, removeAction) => {
+				let lastError = null;
+				for (let attempt = 0; attempt <= uninstallRetryDelaysMs.length; attempt++) {
+					try {
+						await removeAction();
+						return;
+					} catch (err) {
+						lastError = err;
+						if (!isSharingViolation(err) || attempt === uninstallRetryDelaysMs.length) {
+							break;
+						}
+						await pause(uninstallRetryDelaysMs[attempt]);
+					}
+				}
+				if (isSharingViolation(lastError)) {
+					const message = `Owned Saturday file is in use (${targetPath}, ${lastError.code}). Disconnect Saturday in your assistant client and finish Uninstall.`;
+					config.uninstall.status = 'partial';
+					config.uninstall.failed_target = targetPath;
+					config.uninstall.error_code = 'FILE_IN_USE';
+					config.uninstall.error = message;
+					await atomicJson(config.descriptor_path, config);
+					throw branchError('FILE_IN_USE', message);
+				}
+				throw lastError;
+			};
+
+			if (launcherCheck.exists && launcherCheck.path) {
+				await removeWithSharingRetry(launcherCheck.path, async () => {
+					await removeManagedMcpEntry(config);
+				});
+				config.uninstall.removed.push(launcherCheck.path);
+				await atomicJson(config.descriptor_path, config);
+			}
 			for (const path of targets) {
 				await assertSafeRemoval([path]);
-				await fs.rm(path, { recursive: true, force: true });
+				await removeWithSharingRetry(path, async () => {
+					await rmFn(path, { recursive: true, force: true });
+				});
 				config.uninstall.removed.push(path);
 				await atomicJson(config.descriptor_path, config);
 			}
@@ -1154,6 +1212,16 @@ export async function executeOperation(
 					throw branchError(
 						'CANDIDATE_METADATA',
 						'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
+					);
+				if (
+					state.operation === 'update' &&
+					config.mode === 'managed' &&
+					config.mcp_launcher &&
+					pkg.saturday.mcp_launcher_api !== config.mcp_launcher.contract_version
+				)
+					throw branchError(
+						'CANDIDATE_METADATA',
+						'This candidate does not support the installed managed MCP launcher contract. Keep the current build or choose a compatible build.'
 					);
 			}
 			if (
@@ -1386,6 +1454,19 @@ export async function executeOperation(
 				assertExpectedGeneration();
 				assertSavedAccessAtCutover();
 
+				// Mark the owner-local operation receipt as participating in the versioned launcher
+				// handoff before issuing any retirement instruction.
+				state.launcher_handoff = {
+					version: 1,
+					state: 'pending',
+					marked_at: new Date().toISOString(),
+					controller_pid: process.pid,
+					fence_token: updateClaim.token,
+					previous_build: state.previous_build ?? buildSnapshot(config),
+					target_build: state.target_build ?? null
+				};
+				await saveState();
+
 				// Retire all verified MCP runtimes under the non-persistent fence.
 				const retireTargets = (quietResult.capableMcp || []).map(({ pid, instance_id }) => ({
 					pid,
@@ -1590,10 +1671,27 @@ export async function executeOperation(
 			committed_at: new Date().toISOString(),
 			target: committedTarget
 		};
+		if (state.launcher_handoff) {
+			state.launcher_handoff = {
+				...state.launcher_handoff,
+				state: 'committed',
+				committed_at: state.publication.committed_at,
+				target_build: committedTarget
+			};
+		}
 		state.committed_target = committedTarget;
 		state.target_build = { ...(state.target_build || {}), ...committedTarget };
 		state.consumed_check_id = state.check_id ?? null;
-		state.configuration_changed = journal?.config?.node_path !== config.node_path;
+		state.configuration_changed = config.mcp_launcher
+			? !journal?.config?.mcp_launcher ||
+				journal.config.mcp_launcher.node_path !== config.mcp_launcher.node_path
+			: journal?.config?.node_path !== config.node_path;
+		if (config.setup?.mcp_launcher?.status === 'conflict') {
+			const conflictMsg =
+				config.setup.mcp_launcher.message ||
+				'The managed MCP launcher path is occupied by an unowned or edited file and was preserved.';
+			state.warning = state.warning ? `${state.warning} ${conflictMsg}` : conflictMsg;
+		}
 		await saveState();
 		await markCheckConsumed(paths, state.check_id, state.id);
 		await releaseMaintenanceClaim();
@@ -1604,7 +1702,8 @@ export async function executeOperation(
 			// Apply build retention now, protecting only this running controller.
 			await pruneOperationArtifacts(paths, new Set([state.id]));
 		} catch (e) {
-			state.warning = `Completed; staging cleanup needs attention: ${e.message}`;
+			const cleanupWarning = `Completed; staging cleanup needs attention: ${e.message}`;
+			state.warning = state.warning ? `${state.warning} ${cleanupWarning}` : cleanupWarning;
 		}
 		if (wasRunning) {
 			await update('restarting', 'Restarting and verifying the installed build');
@@ -1716,8 +1815,25 @@ export async function executeOperation(
 			}
 		} else if (recoveryRequired) {
 			state.publication = { outcome: 'interrupted', phase: journal?.phase ?? 'unknown' };
-		} else if (state.operation === 'update' && !state.publication?.verified_unchanged) {
-			state.publication = { outcome: 'unchanged' };
+			if (state.launcher_handoff) {
+				state.launcher_handoff = {
+					...state.launcher_handoff,
+					state: 'blocked',
+					resolved_at: new Date().toISOString()
+				};
+				await saveState();
+			}
+		} else if (state.operation === 'update') {
+			state.publication = { outcome: 'unchanged', verified_unchanged: true };
+			if (state.launcher_handoff) {
+				state.launcher_handoff = {
+					...state.launcher_handoff,
+					state: 'unchanged',
+					resolved_at: new Date().toISOString()
+				};
+			}
+			// Persist proof of unchanged publication BEFORE releasing the fence.
+			await saveState();
 		}
 		let restartWarning;
 		// Before publication, the existing compatible app can resume. Afterwards, keep maintenance persistent for explicit repair.

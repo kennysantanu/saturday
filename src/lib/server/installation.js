@@ -275,6 +275,24 @@ export function validateInstallation(value) {
 		throw Object.assign(new Error('Installation tracking_ref must be main or dev.'), {
 			code: 'BRANCH_REF'
 		});
+	if (value.mcp_launcher !== undefined) {
+		const ml = value.mcp_launcher;
+		if (
+			!ml ||
+			typeof ml !== 'object' ||
+			Array.isArray(ml) ||
+			ml.contract_version !== MCP_LAUNCHER_CONTRACT_VERSION ||
+			typeof ml.node_path !== 'string' ||
+			!isAbsolute(ml.node_path) ||
+			resolve(ml.node_path) !== ml.node_path ||
+			/[\r\n\0]/.test(ml.node_path) ||
+			typeof ml.entry_sha256 !== 'string' ||
+			!/^[a-f0-9]{64}$/.test(ml.entry_sha256)
+		)
+			throw new Error(
+				'Installation mcp_launcher metadata is invalid. Repair setup without resetting data.'
+			);
+	}
 	return value;
 }
 export function getInstallation() {
@@ -948,9 +966,17 @@ export async function refreshLoginStartup(previous, next, enabled) {
 }
 
 export const MANAGED_MCP_ENTRY_FILENAME = 'mcp-entry.mjs';
+export const MCP_LAUNCHER_CONTRACT_VERSION = 1;
 export const DEFAULT_MCP_STARTUP_TIMEOUT_MS = 25000;
 
+const MCP_LAUNCHER_PLACEHOLDER = '__SATURDAY_' + 'INSTALLATION_ID__';
+const PRIVATE_RUNTIME_DIR_RE = /^node-v\d+\.\d+\.\d+-(darwin|linux|win)-(arm64|x64)$/;
+
 export function managedMcpEntryMarker(installationId) {
+	return `Saturday managed MCP launcher — installation ${installationId}`;
+}
+
+export function legacyOneShotMcpEntryMarker(installationId) {
 	return `Saturday managed MCP entry — installation ${installationId}`;
 }
 
@@ -959,11 +985,40 @@ export function managedMcpEntryPath(value) {
 	return join(dirname(value.descriptor_path), MANAGED_MCP_ENTRY_FILENAME);
 }
 
-// One-shot managed MCP launcher beside installation.json: waits independently of app/ during
-// maintenance or rename, takes startup admission, rereads build identity, and loads the current
-// bundle in-process. Exported `launchManagedMcp` allows a later persistent launcher to wrap it.
-export function managedMcpEntrySource(installationId) {
-	const marker = managedMcpEntryMarker(installationId);
+function sha256Text(text) {
+	return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function resolveLauncherTemplatePath(codeRoot = null) {
+	const candidates = [
+		...(codeRoot ? [join(codeRoot, 'scripts', 'mcp-entry.mjs')] : []),
+		fileURLToPath(new URL('../../../scripts/mcp-entry.mjs', import.meta.url))
+	];
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) {
+			const st = lstatSync(candidate);
+			if (!st.isSymbolicLink() && st.isFile()) return candidate;
+		}
+	}
+	throw new Error('Checked-in managed MCP launcher template (scripts/mcp-entry.mjs) is missing.');
+}
+
+// Renders the checked-in, dependency-free persistent launcher template for an installation.
+export function managedMcpEntrySource(installationId, { codeRoot = null } = {}) {
+	if (typeof installationId !== 'string' || !installationId) {
+		throw new Error('Installation ID is required to render the managed MCP launcher.');
+	}
+	const templatePath = resolveLauncherTemplatePath(codeRoot);
+	const raw = readFileSync(templatePath, 'utf8').replaceAll('\r\n', '\n');
+	if (!raw.includes(MCP_LAUNCHER_PLACEHOLDER)) {
+		throw new Error('Checked-in managed MCP launcher template is missing its installation marker.');
+	}
+	return raw.replaceAll(MCP_LAUNCHER_PLACEHOLDER, installationId);
+}
+
+// Exact earlier one-shot managed entry template, retained to recognize and upgrade it in place.
+export function legacyOneShotMcpEntrySource(installationId) {
+	const marker = legacyOneShotMcpEntryMarker(installationId);
 	return `#!/usr/bin/env node
 // ${marker}
 // One-shot managed MCP entry: waits independently of app/ during maintenance or rename,
@@ -1429,34 +1484,272 @@ if (isMainEntry()) {
 `;
 }
 
-export async function installManagedMcpEntry(value = getInstallation()) {
+function assertNoSymlinkSegmentsWithin(rootDir, targetPath) {
+	const resolvedRoot = resolve(rootDir);
+	const resolvedTarget = resolve(targetPath);
+	const rel = relative(resolvedRoot, resolvedTarget);
+	if (rel.startsWith('..') || isAbsolute(rel)) {
+		throw new Error(`Path ${resolvedTarget} is outside managed root ${resolvedRoot}.`);
+	}
+	const rootStat = lstatSync(resolvedRoot);
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		throw new Error('Managed installation root must be a real directory, not a symlink/junction.');
+	}
+	if (!rel) return;
+	let current = resolvedRoot;
+	for (const part of rel.split(sep).filter(Boolean)) {
+		current = join(current, part);
+		if (!existsSync(current)) break;
+		if (lstatSync(current).isSymbolicLink()) {
+			throw new Error(`Managed path contains a symlink or junction: ${current}`);
+		}
+	}
+}
+
+function validateManagedLauncherLayout(value, pinnedNodePath) {
+	if (value?.mode !== 'managed' || !value?.descriptor_path) {
+		throw new Error('Managed MCP launcher is only available for managed installations.');
+	}
+	const descriptor = resolve(value.descriptor_path);
+	const descStat = lstatSync(descriptor);
+	if (descStat.isSymbolicLink() || !descStat.isFile()) {
+		throw new Error('Installation descriptor must be a regular file.');
+	}
+	const installRoot = dirname(descriptor);
+	const rootStat = lstatSync(installRoot);
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		throw new Error('Managed installation root must be a real directory, not a symlink/junction.');
+	}
+	if (
+		typeof pinnedNodePath !== 'string' ||
+		!isAbsolute(pinnedNodePath) ||
+		resolve(pinnedNodePath) !== pinnedNodePath ||
+		/[\r\n\0]/.test(pinnedNodePath)
+	) {
+		throw new Error('Pinned launcher Node path must be an absolute resolved path.');
+	}
+
+	const runtimeBase = join(installRoot, 'runtime');
+	const isInsidePrivateRuntime = isInsideRoot(runtimeBase, pinnedNodePath);
+	const knownRuntimes = [
+		{ root: value.runtime_root, node_path: value.node_path, owned: value.runtime_owned },
+		...(value.runtime_history || [])
+	].filter((entry) => entry && typeof entry.node_path === 'string' && entry.node_path);
+	const matchingKnown = knownRuntimes.find((entry) => resolve(entry.node_path) === pinnedNodePath);
+	const validateAsOwned =
+		isInsidePrivateRuntime ||
+		matchingKnown?.owned === true ||
+		(value.runtime_owned === true && matchingKnown?.owned !== false);
+
+	if (validateAsOwned) {
+		const ownedRuntimes = knownRuntimes.filter((entry) => entry.owned === true);
+		const matchingRuntime = ownedRuntimes.find(
+			(entry) =>
+				typeof entry.root === 'string' &&
+				isInsideRoot(runtimeBase, entry.root) &&
+				PRIVATE_RUNTIME_DIR_RE.test(basename(entry.root)) &&
+				resolve(entry.node_path || '') === pinnedNodePath &&
+				isInsideRoot(entry.root, pinnedNodePath)
+		);
+		if (!matchingRuntime) {
+			throw new Error(
+				'Pinned private launcher runtime does not match this installation’s owned runtime set.'
+			);
+		}
+		assertNoSymlinkSegmentsWithin(installRoot, pinnedNodePath);
+		const nodeStat = lstatSync(pinnedNodePath);
+		if (nodeStat.isSymbolicLink() || !nodeStat.isFile()) {
+			throw new Error('Pinned private launcher Node executable must be a regular file.');
+		}
+	} else {
+		let nodeStat;
+		try {
+			nodeStat = statSync(pinnedNodePath);
+		} catch {
+			throw Object.assign(
+				new Error(
+					`External launcher Node executable was not found at ${pinnedNodePath}. Run live setup with a valid Node or copy a fresh assistant configuration from Settings.`
+				),
+				{ code: 'MCP_LAUNCHER_NODE_MISSING' }
+			);
+		}
+		if (!nodeStat.isFile()) {
+			throw new Error(`External launcher Node path is not a file: ${pinnedNodePath}`);
+		}
+	}
+	return { installRoot, entryPath: join(installRoot, MANAGED_MCP_ENTRY_FILENAME) };
+}
+
+async function writeLauncherAtomically(entryPath, content) {
+	const temp = `${entryPath}.${randomUUID()}.tmp`;
+	try {
+		const handle = await fs.open(temp, 'wx', 0o700);
+		try {
+			await handle.writeFile(content, 'utf8');
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temp, entryPath);
+		await syncDirectory(dirname(entryPath));
+	} catch (error) {
+		await fs.rm(temp, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+
+function classifyExistingLauncherFile(entryPath, value, expectedSha256) {
+	const stat = lstatSync(entryPath);
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		throw Object.assign(
+			new Error(
+				'The managed MCP launcher path is occupied by a symlink or non-regular file. It was preserved.'
+			),
+			{ code: 'MCP_LAUNCHER_CONFLICT' }
+		);
+	}
+	const existing = readFileSync(entryPath, 'utf8');
+	const existingSha256 = sha256Text(existing);
+	if (existingSha256 === expectedSha256) {
+		return { kind: 'exact_match', sha256: existingSha256 };
+	}
+	if (value.mcp_launcher?.entry_sha256 && existingSha256 === value.mcp_launcher.entry_sha256) {
+		return { kind: 'recorded_owned', sha256: existingSha256 };
+	}
+	const legacyOneShotSha256 = sha256Text(legacyOneShotMcpEntrySource(value.installation_id));
+	if (existingSha256 === legacyOneShotSha256) {
+		return { kind: 'legacy_oneshot', sha256: existingSha256 };
+	}
+	throw Object.assign(
+		new Error(
+			'The managed MCP launcher path is occupied by an unowned or edited file. It was preserved.'
+		),
+		{ code: 'MCP_LAUNCHER_CONFLICT' }
+	);
+}
+
+export async function prepareManagedMcpLauncher(
+	value = getInstallation(),
+	{ codeRoot = null } = {}
+) {
 	const entryPath = managedMcpEntryPath(value);
 	if (!entryPath) return null;
-	const marker = managedMcpEntryMarker(value.installation_id);
-	const content = managedMcpEntrySource(value.installation_id);
-	await ownedText(entryPath, content, marker, 0o700);
-	return entryPath;
-}
-
-export async function removeManagedMcpEntry(value = getInstallation()) {
-	const entryPath = managedMcpEntryPath(value);
-	if (!entryPath || !existsSync(entryPath)) return { removed: false, path: entryPath };
-	const stat = await fs.lstat(entryPath);
-	const marker = managedMcpEntryMarker(value.installation_id);
-	if (
-		!stat.isFile() ||
-		stat.isSymbolicLink() ||
-		!(await fs.readFile(entryPath, 'utf8')).includes(marker)
-	) {
-		throw new Error('The managed MCP entry path is occupied by an unowned file. It was preserved.');
+	const existingPin = value.mcp_launcher?.node_path || null;
+	let pinnedNode = existingPin || value.node_path;
+	let repinned = false;
+	try {
+		validateManagedLauncherLayout(value, pinnedNode);
+	} catch (error) {
+		if (
+			error?.code === 'MCP_LAUNCHER_NODE_MISSING' &&
+			existingPin &&
+			value.node_path &&
+			existingPin !== value.node_path
+		) {
+			validateManagedLauncherLayout(value, value.node_path);
+			pinnedNode = value.node_path;
+			repinned = true;
+		} else {
+			throw error;
+		}
 	}
-	await fs.rm(entryPath, { force: true });
-	return { removed: true, path: entryPath };
+	const expectedContent = managedMcpEntrySource(value.installation_id, {
+		codeRoot: codeRoot || value.code_root
+	});
+	const expectedSha256 = sha256Text(expectedContent);
+
+	let changed = false;
+	if (existsSync(entryPath)) {
+		const classification = classifyExistingLauncherFile(entryPath, value, expectedSha256);
+		if (classification.kind !== 'exact_match') {
+			await writeLauncherAtomically(entryPath, expectedContent);
+			changed = true;
+		}
+	} else {
+		await writeLauncherAtomically(entryPath, expectedContent);
+		changed = true;
+	}
+
+	return {
+		path: entryPath,
+		changed,
+		repinned,
+		...(repinned ? { previous_node_path: existingPin } : {}),
+		metadata: {
+			contract_version: MCP_LAUNCHER_CONTRACT_VERSION,
+			node_path: pinnedNode,
+			entry_sha256: expectedSha256
+		}
+	};
 }
 
-// Only resolved installation values are exposed; never inherit unrelated process secrets.
-export function assistantConfiguration(value = getInstallation()) {
-	const env = {
+export async function installManagedMcpEntry(value = getInstallation(), options = {}) {
+	const prepared = await prepareManagedMcpLauncher(value, options);
+	return prepared?.path ?? null;
+}
+
+export function verifyManagedMcpEntryOwnership(
+	value = getInstallation(),
+	{ codeRoot = null } = {}
+) {
+	const entryPath = managedMcpEntryPath(value);
+	if (!entryPath) return { exists: false, owned: false, path: null };
+	const installRoot = dirname(resolve(value.descriptor_path));
+	const rootStat = lstatSync(installRoot);
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		throw Object.assign(
+			new Error('Managed installation root is a symlink or non-directory. Launcher preserved.'),
+			{ code: 'MCP_LAUNCHER_CONFLICT' }
+		);
+	}
+	if (!existsSync(entryPath)) return { exists: false, owned: false, path: entryPath };
+	const stat = lstatSync(entryPath);
+	if (stat.isSymbolicLink() || !stat.isFile()) {
+		throw Object.assign(
+			new Error(
+				'The managed MCP entry path is occupied by a symlink or non-regular file. It was preserved.'
+			),
+			{ code: 'MCP_LAUNCHER_CONFLICT' }
+		);
+	}
+	const existingSha256 = sha256Text(readFileSync(entryPath, 'utf8'));
+	if (value.mcp_launcher?.entry_sha256 && existingSha256 === value.mcp_launcher.entry_sha256) {
+		return { exists: true, owned: true, path: entryPath, sha256: existingSha256 };
+	}
+	try {
+		const templateSha256 = sha256Text(
+			managedMcpEntrySource(value.installation_id, { codeRoot: codeRoot || value.code_root })
+		);
+		if (existingSha256 === templateSha256) {
+			return { exists: true, owned: true, path: entryPath, sha256: existingSha256 };
+		}
+	} catch {
+		// Template may already be removed; rely on recorded digest or earlier one-shot template below.
+	}
+	const legacyOneShotSha256 = sha256Text(legacyOneShotMcpEntrySource(value.installation_id));
+	if (existingSha256 === legacyOneShotSha256) {
+		return { exists: true, owned: true, path: entryPath, sha256: existingSha256 };
+	}
+	throw Object.assign(
+		new Error(
+			'The managed MCP entry path is occupied by an unowned or edited file. It was preserved.'
+		),
+		{ code: 'MCP_LAUNCHER_CONFLICT' }
+	);
+}
+
+export async function removeManagedMcpEntry(value = getInstallation(), options = {}) {
+	const check = verifyManagedMcpEntryOwnership(value, options);
+	if (!check.exists || !check.path) return { removed: false, path: check.path };
+	// Re-verify regular non-symlink ownership immediately before unlinking as a file.
+	verifyManagedMcpEntryOwnership(value, options);
+	await fs.unlink(check.path);
+	await syncDirectory(dirname(check.path));
+	return { removed: true, path: check.path };
+}
+
+function legacyAssistantEnv(value) {
+	return {
 		...(value.descriptor_path ? { SATURDAY_INSTALLATION_PATH: value.descriptor_path } : {}),
 		SATURDAY_PROJECT_ROOT: value.code_root,
 		SATURDAY_DB_PATH: value.database,
@@ -1465,10 +1758,41 @@ export function assistantConfiguration(value = getInstallation()) {
 		SATURDAY_EXTENSIONS_PATH: value.extension_code,
 		...(value.pdf_cache ? { PUPPETEER_CACHE_DIR: value.pdf_cache } : {})
 	};
+}
+
+// Only resolved installation values are exposed; never inherit unrelated process secrets.
+export function assistantConfiguration(value = getInstallation()) {
 	const managedEntry = managedMcpEntryPath(value);
+	if (managedEntry) {
+		const rawPin = value.mcp_launcher?.node_path || null;
+		const installRoot = dirname(resolve(value.descriptor_path));
+		const runtimeBase = join(installRoot, 'runtime');
+		let pinnedNode = rawPin || value.node_path;
+		if (
+			rawPin &&
+			!isInsideRoot(runtimeBase, rawPin) &&
+			value.node_path &&
+			rawPin !== value.node_path &&
+			!existsSync(rawPin) &&
+			existsSync(value.node_path)
+		) {
+			pinnedNode = value.node_path;
+		}
+		const entry = {
+			command: pinnedNode,
+			args: [managedEntry]
+		};
+		const toml = [
+			'[mcp_servers.saturday]',
+			`command = ${JSON.stringify(entry.command)}`,
+			`args = ${JSON.stringify(entry.args)}`
+		].join('\n');
+		return { entry, json: JSON.stringify({ mcpServers: { saturday: entry } }, null, 2), toml };
+	}
+	const env = legacyAssistantEnv(value);
 	const entry = {
 		command: value.node_path,
-		args: [managedEntry || join(value.code_root, 'build', 'mcp', 'index.js')],
+		args: [join(value.code_root, 'build', 'mcp', 'index.js')],
 		env
 	};
 	const toml = [
@@ -1508,11 +1832,6 @@ export async function configureAssistantJson(
 		if (!object(config) || (config.mcpServers !== undefined && !object(config.mcpServers)))
 			throw new Error('Expected a JSON object with an optional mcpServers object.');
 		const entry = assistantConfiguration(value).entry;
-		const directEntry = {
-			command: value.node_path,
-			args: [join(value.code_root, 'build', 'mcp', 'index.js')],
-			env: entry.env
-		};
 		const existing = config.mcpServers?.saturday;
 		const canonical = (v) =>
 			Array.isArray(v)
@@ -1524,13 +1843,40 @@ export async function configureAssistantJson(
 								.map((key) => [key, canonical(v[key])])
 						)
 					: v;
-		const same =
-			existing && JSON.stringify(canonical(existing)) === JSON.stringify(canonical(entry));
-		const sameOwnedDirect =
-			existing &&
-			value.mode === 'managed' &&
-			JSON.stringify(canonical(existing)) === JSON.stringify(canonical(directEntry));
-		if (remove && existing && !same && !sameOwnedDirect)
+		const canonicalExisting = existing ? JSON.stringify(canonical(existing)) : null;
+		const same = Boolean(
+			canonicalExisting && canonicalExisting === JSON.stringify(canonical(entry))
+		);
+		const removableManagedEntries = [];
+		if (value.mode === 'managed' && value.descriptor_path) {
+			const managedEntry = managedMcpEntryPath(value);
+			const directArg = join(value.code_root, 'build', 'mcp', 'index.js');
+			const histEnv = legacyAssistantEnv(value);
+			const knownNodes = [
+				...new Set(
+					[
+						value.mcp_launcher?.node_path,
+						value.node_path,
+						...(value.runtime_history || []).map((r) => r?.node_path)
+					].filter((n) => typeof n === 'string' && n.length > 0)
+				)
+			];
+			for (const nodePath of knownNodes) {
+				// Current managed launcher entry (for any known owned/configured Node of this install).
+				removableManagedEntries.push({ command: nodePath, args: [managedEntry] });
+				// Exact historical one-shot managed entry with explicit env.
+				removableManagedEntries.push({ command: nodePath, args: [managedEntry], env: histEnv });
+				// Exact historical direct entry pointing at build/mcp/index.js with explicit env.
+				removableManagedEntries.push({ command: nodePath, args: [directArg], env: histEnv });
+			}
+		}
+		const sameOwnedHistorical = Boolean(
+			canonicalExisting &&
+			removableManagedEntries.some(
+				(candidate) => JSON.stringify(canonical(candidate)) === canonicalExisting
+			)
+		);
+		if (remove && existing && !same && !sameOwnedHistorical)
 			throw new Error(
 				'The Saturday entry belongs to another installation or has changed. Review it manually.'
 			);

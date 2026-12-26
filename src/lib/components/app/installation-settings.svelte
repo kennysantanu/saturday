@@ -147,7 +147,7 @@
 				tone: 'error',
 				title: 'Restart failed',
 				reason: isLocal
-					? `Saturday installed ${built}, but could not verify its restart on the original address. ${progress.error || progress.step || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'}`
+					? `Saturday installed ${built}, but could not verify its restart on the original address. ${progress.error || progress.step || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'} Connected managed assistants remain usable on the installed build while Retry start restores the web interface.`
 					: `Saturday installed ${built}, but could not verify its restart on the original address. Use an already configured host-admin connection on the server computer for status, Retry start or Repair.`,
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
@@ -214,7 +214,7 @@
 							? 'The UI is stopped. Your data and backups are retained for reinstall.'
 							: 'The UI is stopped. The confirmed owned data was removed.'
 						: progress.step ||
-							'Saturday is ready. If your assistant did not reconnect automatically, use Reconnect Saturday, then verify with get_saturday_info.',
+							'Saturday is ready. Managed assistant connections resume automatically on the new build; if your client uses a direct connection or disconnected, use Reconnect Saturday and verify with get_saturday_info.',
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
 				action:

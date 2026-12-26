@@ -29,9 +29,10 @@ function candidate({ root, commit, verifiedCommit, tag }) {
 	if (
 		pkg.saturday?.access_api !== 1 ||
 		pkg.saturday?.lan_api !== 1 ||
-		pkg.saturday?.strict_port_api !== 1
+		pkg.saturday?.strict_port_api !== 1 ||
+		pkg.saturday?.mcp_launcher_api !== 1
 	)
-		throw new Error('Invalid access/LAN/strict-port compatibility declarations.');
+		throw new Error('Invalid access/LAN/strict-port/launcher compatibility declarations.');
 	if (
 		!isDeepStrictEqual(pkg.saturday?.storage, {
 			database: storageCompatibility.database,

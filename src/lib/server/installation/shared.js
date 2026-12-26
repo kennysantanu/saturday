@@ -352,7 +352,12 @@ async function github(path) {
 		);
 	return response.json();
 }
-async function candidateMetadata(commit, request, target, { reset_data = false } = {}) {
+async function candidateMetadata(
+	commit,
+	request,
+	target,
+	{ reset_data = false, config = null } = {}
+) {
 	if (!SHA_RE.test(commit || ''))
 		throw branchError('CANDIDATE_METADATA', 'Candidate package metadata is unavailable.');
 	const content = await request(`/contents/package.json?ref=${commit}`);
@@ -384,6 +389,23 @@ async function candidateMetadata(commit, request, target, { reset_data = false }
 			throw branchError(
 				'CANDIDATE_METADATA',
 				'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
+			);
+		let liveConfig = config;
+		if (!liveConfig) {
+			try {
+				liveConfig = getInstallation();
+			} catch {
+				liveConfig = null;
+			}
+		}
+		if (
+			liveConfig?.mode === 'managed' &&
+			liveConfig?.mcp_launcher &&
+			pkg.saturday.mcp_launcher_api !== liveConfig.mcp_launcher.contract_version
+		)
+			throw branchError(
+				'CANDIDATE_METADATA',
+				'This candidate does not support the installed managed MCP launcher contract. Keep the current build or choose a compatible build.'
 			);
 	}
 	if (

@@ -64,16 +64,20 @@ export const serverPaths = () => {
 function validateStatePaths() {
 	const paths = serverPaths();
 	for (const path of [paths.root, paths.activities, paths.drain]) {
-		if (existsSync(path)) {
+		try {
 			const stat = lstatSync(path);
 			if (stat.isSymbolicLink() || !stat.isDirectory())
 				throw new Error('Unsafe server state directory. Repair without resetting data.');
+		} catch (e) {
+			if (e.code !== 'ENOENT') throw e;
 		}
 	}
-	if (existsSync(paths.maintenance)) {
+	try {
 		const stat = lstatSync(paths.maintenance);
 		if (stat.isSymbolicLink() || !stat.isFile())
 			throw new Error('Unsafe server maintenance state. Repair without resetting data.');
+	} catch (e) {
+		if (e.code !== 'ENOENT') throw e;
 	}
 }
 const alive = (pid) => {

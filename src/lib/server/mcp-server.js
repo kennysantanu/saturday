@@ -14,7 +14,8 @@ import { buildInfo } from './compatibility.js';
 import { ServiceError, ValidationError } from '../domain/validation.js';
 import { publicBackupError } from './backups.js';
 import { publicFileError } from './files/store.js';
-import { atomicJson, getInstallation } from './installation.js';
+import { atomicJson, assertInstallationStorage, getInstallation } from './installation.js';
+import { databaseIdentity, assertFileStorageCompatible } from './database.js';
 import { releaseProcessLease } from './process-leases.js';
 import {
 	acquireServerActivity,
@@ -178,6 +179,18 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 	let destroyed = Boolean(rawStdin.destroyed);
 	let deferredEnd = false;
 	let deferredClose = false;
+	let receivedFrameCount = 0;
+	let cutoffFrameCount = null;
+	const cutoffWaiters = new Set();
+
+	const notifyCutoffWaiters = () => {
+		for (const waiter of [...cutoffWaiters]) {
+			if (receivedFrameCount >= waiter.target) {
+				cutoffWaiters.delete(waiter);
+				waiter.resolve(true);
+			}
+		}
+	};
 
 	Object.defineProperties(adapter, {
 		readableEnded: { get: () => (pausedForRetirement ? false : ended) },
@@ -188,25 +201,34 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 		return adapter;
 	};
 	adapter.resume = () => {
-		if (!pausedForRetirement) rawStdin.resume?.();
+		if (
+			!pausedForRetirement &&
+			(cutoffFrameCount === null || receivedFrameCount < cutoffFrameCount)
+		) {
+			rawStdin.resume?.();
+		}
 		return adapter;
 	};
 
 	const emitLine = (lineBuf) => {
+		receivedFrameCount += 1;
 		onFrameStart();
 		try {
 			adapter.emit('data', lineBuf);
 		} finally {
 			onFrameEnd();
+			notifyCutoffWaiters();
 		}
 	};
 
-	const onData = (chunk) => {
-		if (pausedForRetirement) return;
-		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-		buffer = buffer.length ? Buffer.concat([buffer, buf]) : buf;
+	const reachedCutoff = () => cutoffFrameCount !== null && receivedFrameCount >= cutoffFrameCount;
+
+	const drainBuffer = () => {
 		for (;;) {
-			if (pausedForRetirement) return;
+			if (pausedForRetirement || reachedCutoff()) {
+				if (reachedCutoff()) rawStdin.pause?.();
+				return;
+			}
 			const nl = buffer.indexOf(0x0a);
 			if (nl === -1) break;
 			const lineBuf = buffer.subarray(0, nl + 1);
@@ -214,13 +236,29 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 			emitLine(lineBuf);
 		}
 	};
+
+	const onData = (chunk) => {
+		if (pausedForRetirement || reachedCutoff()) return;
+		const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+		buffer = buffer.length ? Buffer.concat([buffer, buf]) : buf;
+		drainBuffer();
+	};
 	const onError = (err) => {
 		adapter.emit('error', err);
 	};
 	const onEnd = () => {
 		ended = true;
-		if (pausedForRetirement) {
+		if (pausedForRetirement || cutoffFrameCount !== null) {
+			if (buffer.length > 0 && !pausedForRetirement && !reachedCutoff()) {
+				const tail = buffer;
+				buffer = Buffer.alloc(0);
+				emitLine(tail);
+			}
 			deferredEnd = true;
+			for (const waiter of [...cutoffWaiters]) {
+				cutoffWaiters.delete(waiter);
+				waiter.resolve(receivedFrameCount >= waiter.target);
+			}
 			return;
 		}
 		if (buffer.length > 0) {
@@ -232,8 +270,12 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 	};
 	const onClose = () => {
 		destroyed = true;
-		if (pausedForRetirement) {
+		if (pausedForRetirement || cutoffFrameCount !== null) {
 			deferredClose = true;
+			for (const waiter of [...cutoffWaiters]) {
+				cutoffWaiters.delete(waiter);
+				waiter.resolve(receivedFrameCount >= waiter.target);
+			}
 			return;
 		}
 		adapter.emit('close');
@@ -242,19 +284,22 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 	let started = false;
 	return {
 		stream: adapter,
+		get receivedFrameCount() {
+			return receivedFrameCount;
+		},
 		start() {
 			if (started) return;
 			started = true;
 			if (rawStdin.readableEnded) {
 				ended = true;
 				setImmediate(() => {
-					if (!pausedForRetirement) adapter.emit('end');
+					if (!pausedForRetirement && cutoffFrameCount === null) adapter.emit('end');
 				});
 			}
 			if (rawStdin.destroyed) {
 				destroyed = true;
 				setImmediate(() => {
-					if (!pausedForRetirement) adapter.emit('close');
+					if (!pausedForRetirement && cutoffFrameCount === null) adapter.emit('close');
 				});
 			}
 			rawStdin.on('data', onData);
@@ -262,11 +307,45 @@ function createTrackedStdin(rawStdin, { onFrameStart, onFrameEnd }) {
 			rawStdin.on('end', onEnd);
 			rawStdin.on('close', onClose);
 		},
+		waitForFrameCount(targetCount, timeoutMs = 5000) {
+			cutoffFrameCount = targetCount;
+			drainBuffer();
+			if (receivedFrameCount >= targetCount) {
+				rawStdin.pause?.();
+				return Promise.resolve(true);
+			}
+			if (ended || destroyed) {
+				return Promise.resolve(false);
+			}
+			rawStdin.resume?.();
+			return new Promise((resolveWait) => {
+				let settled = false;
+				const finish = (ok) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					cutoffWaiters.delete(waiter);
+					if (ok) rawStdin.pause?.();
+					resolveWait(ok);
+				};
+				const waiter = { target: targetCount, resolve: finish };
+				const timer = setTimeout(
+					() => finish(receivedFrameCount >= targetCount),
+					Math.max(1, timeoutMs)
+				);
+				timer.unref?.();
+				cutoffWaiters.add(waiter);
+			});
+		},
 		pauseInput() {
 			pausedForRetirement = true;
 			rawStdin.pause?.();
 		},
 		dispose() {
+			for (const waiter of [...cutoffWaiters]) {
+				cutoffWaiters.delete(waiter);
+				waiter.resolve(false);
+			}
 			if (started) {
 				rawStdin.off('data', onData);
 				rawStdin.off('error', onError);
@@ -327,27 +406,40 @@ function publicDeletionError(error) {
 	return publicFileError(error);
 }
 
-const UPDATE_FENCE_MESSAGE =
-	'Saturday is preparing an update and pausing new assistant tool work. Wait for the update to finish and retry, or use Reconnect Saturday once ready.';
+const UPDATE_FENCE_MESSAGE_MANAGED =
+	'Saturday is preparing an update and pausing new assistant work. Wait for the update to finish and retry; the requested operation did not run. Check Saturday Settings or host status for progress.';
+const UPDATE_FENCE_MESSAGE_DIRECT =
+	'Saturday is preparing an update and pausing new assistant work. Wait for the update to finish and retry, or use Reconnect Saturday once ready; the requested operation did not run.';
+const MAINTENANCE_JSONRPC_ERROR_CODE = -32070;
+const HOUSEKEEPING_METHODS = new Set(['initialize', 'ping', 'server/discover']);
 
-function updateFenceToolError(errorGroup) {
-	if (!errorGroup) {
-		return {
-			content: [{ type: 'text', text: `Error: ${UPDATE_FENCE_MESSAGE}` }],
-			isError: true
-		};
-	}
+function updateFenceToolError(managedRuntime = false) {
+	const message = managedRuntime ? UPDATE_FENCE_MESSAGE_MANAGED : UPDATE_FENCE_MESSAGE_DIRECT;
 	return {
 		content: [
 			{
 				type: 'text',
 				text: JSON.stringify({
-					ok: false,
-					error: { code: 'BUSY', retryable: true, message: UPDATE_FENCE_MESSAGE }
+					code: 'SATURDAY_UPDATING',
+					retryable: true,
+					message
 				})
 			}
 		],
 		isError: true
+	};
+}
+
+function updateFenceJsonRpcError(managedRuntime = false) {
+	const message = managedRuntime ? UPDATE_FENCE_MESSAGE_MANAGED : UPDATE_FENCE_MESSAGE_DIRECT;
+	return {
+		code: MAINTENANCE_JSONRPC_ERROR_CODE,
+		message,
+		data: {
+			code: 'SATURDAY_UPDATING',
+			retryable: true,
+			message
+		}
 	};
 }
 
@@ -372,6 +464,8 @@ export async function startMcpServer({
 	startupAdmission = null,
 	startupDeadline = null,
 	expectedBuild = null,
+	managedRuntime = false,
+	retirementBridge = null,
 	exitProcess = true,
 	tickIntervalMs = 1000,
 	drainPollMs = 100
@@ -537,8 +631,10 @@ export async function startMcpServer({
 	};
 
 	let retirePromise = null;
-	const beginRetirement = () => {
+	const beginRetirement = (liveRecord = null) => {
 		if (retirePromise) return retirePromise;
+		// Once retirement starts (and notice is sent), the child finishes
+		// retiring even if the update controller dies afterward.
 		retiring = true;
 		stopping = true;
 		if (tickTimer) {
@@ -550,16 +646,66 @@ export async function startMcpServer({
 			fastDrainTimer = null;
 		}
 		retirePromise = (async () => {
-			// Pause stdin without synthesizing EOF so in-flight SDK request signals are not aborted.
-			trackedStdin.pauseInput();
-			const handlerDeadline = Date.now() + 5000;
-			while (
-				(inFlightToolHandlers > 0 || pendingRequests.size > 0 || inFlightRawFrames > 0) &&
-				Date.now() < handlerDeadline
-			) {
-				await delay(25);
+			let retirementOk = true;
+			let finalFrameCount = null;
+			const totalRetireMs =
+				Number.isFinite(retirementBridge?.retireDeadlineMs) && retirementBridge.retireDeadlineMs > 0
+					? retirementBridge.retireDeadlineMs
+					: 15000;
+			const retireDeadline = Date.now() + totalRetireMs;
+
+			if (retirementBridge && typeof retirementBridge.requestRetirementCutoff === 'function') {
+				try {
+					// Keep stdin open while sending notice, awaiting launcher cutoff ack,
+					// receiving frames through finalFrameCount, settling handlers, and flushing stdout!
+					const cutoff = await retirementBridge.requestRetirementCutoff({
+						pid: lease?.pid ?? process.pid,
+						instanceId: lease?.instance_id ?? null,
+						operationId: liveRecord?.operation_id ?? null,
+						fenceToken: liveRecord?.token ?? null,
+						controllerPid: liveRecord?.pid ?? null
+					});
+					finalFrameCount = cutoff.finalFrameCount;
+					const framesOk = await trackedStdin.waitForFrameCount(
+						finalFrameCount,
+						Math.max(100, retireDeadline - Date.now())
+					);
+					if (!framesOk) {
+						retirementOk = false;
+					} else {
+						while (
+							(inFlightToolHandlers > 0 || pendingRequests.size > 0 || inFlightRawFrames > 0) &&
+							Date.now() < retireDeadline
+						) {
+							await delay(20);
+						}
+						if (inFlightToolHandlers > 0 || pendingRequests.size > 0 || inFlightRawFrames > 0) {
+							retirementOk = false;
+						} else {
+							const flushed = await trackedStdout.waitForFlush(
+								Math.max(100, retireDeadline - Date.now())
+							);
+							if (!flushed) retirementOk = false;
+						}
+					}
+				} catch {
+					retirementOk = false;
+				}
+				trackedStdin.pauseInput();
+			} else {
+				// Direct / legacy one-shot path: pause stdin without synthesizing EOF so in-flight
+				// SDK request signals are not aborted, wait for active handlers, then flush stdout.
+				trackedStdin.pauseInput();
+				const handlerDeadline = Date.now() + 5000;
+				while (
+					(inFlightToolHandlers > 0 || pendingRequests.size > 0 || inFlightRawFrames > 0) &&
+					Date.now() < handlerDeadline
+				) {
+					await delay(25);
+				}
+				await trackedStdout.waitForFlush(5000);
 			}
-			await trackedStdout.waitForFlush(5000);
+
 			try {
 				await server.close();
 			} catch {
@@ -572,9 +718,15 @@ export async function startMcpServer({
 			} catch {
 				// Exit hook also removes our lease file.
 			}
-			if (exitProcess) {
-				process.exit(0);
+			try {
+				retirementBridge?.notifyRetirementComplete?.({ finalFrameCount, ok: retirementOk });
+			} catch {
+				// Best-effort completion notice.
 			}
+			if (exitProcess) {
+				process.exit(retirementOk ? 0 : 1);
+			}
+			return { ok: retirementOk, finalFrameCount };
 		})();
 		return retirePromise;
 	};
@@ -604,7 +756,7 @@ export async function startMcpServer({
 			// already verified live.pid is alive). Once beginRetirement latches retiring=true,
 			// the child keeps retiring even if the controller dies afterward.
 			if (matchesRetireTarget(live)) {
-				void beginRetirement();
+				void beginRetirement(live);
 			}
 			return;
 		}
@@ -625,8 +777,8 @@ export async function startMcpServer({
 
 	trackedStdout.onChange(scheduleQuietCheck);
 
-	const runTrackedTool = async (errorGroup, fn) => {
-		if (isFencedNow()) return updateFenceToolError(errorGroup);
+	const runTrackedTool = async (_errorGroup, fn) => {
+		if (isFencedNow()) return updateFenceToolError(managedRuntime);
 		inFlightToolHandlers += 1;
 		try {
 			return await fn();
@@ -645,13 +797,13 @@ export async function startMcpServer({
 		],
 		[
 			'get_update_status',
-			'Read the last Saturday installation operation and update check without starting another operation. After an update completes, reconnect if your assistant client did not auto-reconnect and compare version/installation/dataset/build with Settings.',
+			'Read the last Saturday installation operation and update check without starting another operation. On a managed launcher connection, wait for the same connection to resume and call this tool to read the result; on a direct connection, reconnect if needed and compare version/installation/dataset/build with Settings.',
 			z.object({}).strict(),
 			() => ({ operation: localPlatform.operationStatus(), check: localPlatform.installedCheck() })
 		],
 		[
 			'update_saturday',
-			'Queue the exact checked Saturday update after explicit user approval. Requires check_id from check_for_updates and confirm:true. A queued receipt means the update was accepted, not finished. The independent controller stages software, waits up to two minutes for active work to finish, cooperatively disconnects connected runtimes, then backs up, migrates and publishes. Use Reconnect Saturday after completion in Settings if your client does not reconnect automatically, then call get_saturday_info and read a known record. No arbitrary commands, paths, password changes or uninstall.',
+			'Queue the exact checked Saturday update after explicit user approval. Requires check_id from check_for_updates and confirm:true. A queued receipt means the update was accepted, not finished. The independent controller stages software, waits up to two minutes for active work to finish, cooperatively hands off managed connections or disconnects direct runtimes, then backs up, migrates and publishes. On a managed launcher connection, wait for the same connection to resume, then check get_update_status, call get_saturday_info and read a known record. On a direct connection, use Reconnect Saturday after completion in Settings. No arbitrary commands, paths, password changes or uninstall.',
 			z.object({ check_id: z.string().uuid(), confirm: z.literal(true) }).strict(),
 			async ({ check_id, confirm }) => ({
 				operation: await localPlatform.queueOperation('update', {
@@ -659,9 +811,10 @@ export async function startMcpServer({
 					confirm,
 					wait_for_disconnect: true
 				}),
-				reconnect_required: true,
-				next_step:
-					'The update has been accepted and queued. The independent controller will stage the build, wait for active work to finish, and disconnect connected runtimes automatically. Check completion in Settings, use Reconnect Saturday if your client does not reconnect automatically, then call get_saturday_info and read a known record.'
+				reconnect_required: !managedRuntime,
+				next_step: managedRuntime
+					? 'The update has been accepted and queued. The independent controller will stage the build, wait for active work to finish, and hand off this managed assistant connection to the new build automatically. Wait for the same connection to resume, then call get_update_status and get_saturday_info and read a known record. If your client disconnects instead of resuming, use Reconnect Saturday.'
+					: 'The update has been accepted and queued. The independent controller will stage the build, wait for active work to finish, and disconnect connected runtimes automatically. Check completion in Settings, use Reconnect Saturday if your client does not reconnect automatically, then call get_saturday_info and read a known record.'
 			})
 		],
 		[
@@ -885,6 +1038,14 @@ export async function startMcpServer({
 		}
 		checkDeadline();
 
+		// Validate storage compatibility and health before registering a lease.
+		assertInstallationStorage();
+		if (config.descriptor_path && config.initialized?.database && config.initialized?.files) {
+			databaseIdentity();
+			assertFileStorageCompatible();
+		}
+		checkDeadline();
+
 		try {
 			lease = await withStartupBudget(registerExtensionRuntime('mcp', { drainApi: 1 }), () =>
 				releaseProcessLease(config).catch(() => {})
@@ -921,12 +1082,32 @@ export async function startMcpServer({
 
 		await withStartupBudget(server.connect(transport), () => server.close().catch(() => {}));
 		// Wrap transport.onmessage AFTER server.connect attaches its handler so we track
-		// every admitted JSON-RPC request and cancellation without interfering with SDK parsing.
+		// every admitted JSON-RPC request and cancellation without interfering with SDK parsing,
+		// and enforce unified maintenance refusals for non-housekeeping requests while fenced.
 		const sdkOnMessage = transport.onmessage;
 		transport.onmessage = (message, extra) => {
 			if (message && typeof message === 'object') {
 				if (typeof message.method === 'string' && message.id !== undefined && message.id !== null) {
 					pendingRequests.add(requestIdKey(message.id));
+					if (!HOUSEKEEPING_METHODS.has(message.method) && isFencedNow()) {
+						const reply =
+							message.method === 'tools/call'
+								? {
+										jsonrpc: '2.0',
+										id: message.id,
+										result: updateFenceToolError(managedRuntime)
+									}
+								: {
+										jsonrpc: '2.0',
+										id: message.id,
+										error: updateFenceJsonRpcError(managedRuntime)
+									};
+						void transport.send(reply).catch(() => {
+							pendingRequests.delete(requestIdKey(message.id));
+							scheduleQuietCheck();
+						});
+						return;
+					}
 				} else if (
 					message.method === 'notifications/cancelled' &&
 					message.params?.requestId !== undefined &&
@@ -963,7 +1144,11 @@ export async function startMcpServer({
 			server,
 			transport,
 			lease,
+			build: buildInfo,
 			isQuiet,
+			get receivedFrameCount() {
+				return trackedStdin.receivedFrameCount;
+			},
 			async close() {
 				if (tickTimer) {
 					clearInterval(tickTimer);

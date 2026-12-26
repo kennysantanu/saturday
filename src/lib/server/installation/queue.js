@@ -106,6 +106,7 @@ async function enqueueWorkerOperation(
 	].filter((root) => root && existsSync(root));
 	for (const file of [
 		'scripts/install.mjs',
+		'scripts/mcp-entry.mjs',
 		'src/lib/distribution.js',
 		'src/lib/server/installation.js',
 		'src/lib/server/access-settings.js',
@@ -263,6 +264,15 @@ export async function queueCheckedUpdate(
 			throw branchError(
 				'CANDIDATE_METADATA',
 				'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
+			);
+		if (
+			config.mode === 'managed' &&
+			config.mcp_launcher &&
+			check.target?.requirements?.mcp_launcher_api !== config.mcp_launcher.contract_version
+		)
+			throw branchError(
+				'CANDIDATE_METADATA',
+				'This candidate does not support the installed managed MCP launcher contract. Keep the current build or choose a compatible build.'
 			);
 		const server = serverSummary();
 		const savedAccess = readAccessSettings();
@@ -993,7 +1003,7 @@ export function formatAssistantConnectionNotice(blocking) {
 			notice: {
 				title: 'Assistant connected',
 				message:
-					'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish, then disconnect your assistant automatically before updating. Use Reconnect Saturday afterward if your client does not reconnect automatically.'
+					'An assistant is connected to Saturday. Saturday will wait for active assistant work to finish before updating. Managed launcher connections stay open and resume automatically on the new build; direct connections disconnect and may need Reconnect Saturday afterward.'
 			}
 		};
 	}

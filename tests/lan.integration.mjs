@@ -854,7 +854,13 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 					available: true,
 					url: 'https://github.com/kennysantanu/saturday/releases/tag/v0.1.9',
 					notes: 'LAN release test notes',
-					requirements: { strict_port_api: 1, installation_api: 1, access_api: 1, lan_api: 1 }
+					requirements: {
+						strict_port_api: 1,
+						mcp_launcher_api: 1,
+						installation_api: 1,
+						access_api: 1,
+						lan_api: 1
+					}
 				}
 			})
 		);
