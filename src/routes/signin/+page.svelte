@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { enhance } from '$app/forms';
-	import { enhanceWithFocus } from '$lib/forms';
+	import { tick } from 'svelte';
+	import { applyAction, enhance } from '$app/forms';
+	import { focusFirstError, withPending } from '$lib/forms';
 	import PageShell from '$lib/components/app/page-shell.svelte';
 	import PageHeader from '$lib/components/app/page-header.svelte';
 	import SectionCard from '$lib/components/app/section-card.svelte';
@@ -9,14 +10,55 @@
 	import { Input } from '$lib/components/ui/input/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	let { data, form } = $props();
+	let connectionUpdating = $state(false);
+	let connectionError = $state('');
+	$effect(() => {
+		void form;
+		connectionUpdating = false;
+		connectionError = '';
+	});
 </script>
 
 <PageShell title="Sign in" width="form">
 	<PageHeader title="Sign in to Saturday" description="Enter Saturday’s password." />
 	<SectionCard title="Password login">
-		{#if form?.loginError}<Notice tone="error" title="Could not sign in">{form.loginError}</Notice
-			>{/if}
-		<form method="POST" use:enhance={enhanceWithFocus} class="space-y-5">
+		{#if connectionError}
+			<Notice tone="error" title="Could not sign in">{connectionError}</Notice>
+		{:else if form?.updating || connectionUpdating}
+			<Notice tone="info" title="Updating">
+				Saturday is updating or restarting. Keep this page open and sign in again once the update
+				finishes.
+			</Notice>
+		{:else if form?.loginError}
+			<Notice tone="error" title="Could not sign in">{form.loginError}</Notice>
+		{/if}
+		<form
+			method="POST"
+			use:enhance={withPending(() => async ({ result, update }) => {
+				if (result.type === 'error') {
+					if (result.status === 409) {
+						connectionUpdating = true;
+						connectionError = '';
+					} else {
+						connectionUpdating = false;
+						connectionError = 'Could not reach Saturday. Check that it is running, then try again.';
+						await tick();
+						focusFirstError();
+					}
+					return;
+				}
+				connectionUpdating = false;
+				connectionError = '';
+				if (result.type === 'redirect') {
+					await applyAction(result);
+					return;
+				}
+				await update({ reset: false });
+				await tick();
+				focusFirstError();
+			})}
+			class="space-y-5"
+		>
 			<p class="required-note">* Required</p>
 			<Field id="signin-password" label="Password" required>
 				{#snippet control(attrs)}<Input

@@ -5,6 +5,7 @@ import { accessCookieName, localBrowser } from '$lib/server/access-settings.js';
 import { getInstallation } from '$lib/server/installation.js';
 import { validServerSession } from '$lib/server/server-lifecycle.js';
 import { localPlatform } from '$lib/server/platform.js';
+import { publicBackupError } from '$lib/server/backups.js';
 
 export async function GET(event) {
 	const { params, url, request } = event;
@@ -161,6 +162,11 @@ export async function GET(event) {
 			}
 		});
 	} catch (e) {
-		error(e.code === 'NOT_FOUND' ? 404 : 400, e.code ? e.message : 'Backup download failed.');
+		const message = localBrowser(event)
+			? e?.code
+				? e.message
+				: 'Backup download failed.'
+			: publicBackupError(e).message;
+		error(e?.code === 'NOT_FOUND' || e?.code === 'not_found' ? 404 : 400, message);
 	}
 }

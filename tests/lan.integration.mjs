@@ -177,11 +177,73 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 		});
 		assert.equal(workflowChange.status, 200, 'workflow data controls remain available on LAN');
 		assert(workflowChange.text.includes('LAN workflow stage'));
-		// Plant a saved operation receipt on disk to verify remote Settings loaders never leak receipt fields.
+		const lanBackup = await http(lan, '/settings?/backup', {
+			method: 'POST',
+			fields: { contents: 'all' },
+			headers: { origin: lan, accept: 'text/html' }
+		});
+		assert.equal(lanBackup.status, 303, 'permitted backup creation remains available on LAN');
+		// Unknown UUIDs on LAN backup/restore actions must never leak host filesystem paths (passwordless LAN).
+		const unknownUuid = '00000000-0000-4000-8000-000000000001';
+		for (const [actionPath, fields] of [
+			['/settings?/fileRestore', { restore_id: unknownUuid, confirm: 'true' }],
+			['/settings?/filePrepare', { backup_id: unknownUuid, mode: 'replace' }],
+			['/settings?/filePairPrepare', { file_backup_id: unknownUuid }],
+			['/settings?/filePairRestore', { restore_id: unknownUuid, confirm: 'true' }],
+			['/settings?/prepare', { backup_id: `files:${unknownUuid}` }]
+		]) {
+			const res = await http(lan, actionPath, {
+				method: 'POST',
+				fields,
+				headers: {
+					origin: lan,
+					accept: 'application/json',
+					'x-sveltekit-action': 'true'
+				}
+			});
+			assert.equal(
+				res.status,
+				200,
+				`passwordless LAN ${actionPath} returns action failure envelope`
+			);
+			const parsed = JSON.parse(res.text);
+			assert.equal(parsed.type, 'failure', `passwordless LAN ${actionPath} fails cleanly`);
+			assert.equal(parsed.status, 400);
+			assert.equal(
+				res.text.includes(root),
+				false,
+				`passwordless LAN ${actionPath} must not leak data root path`
+			);
+			assert.equal(
+				res.text.includes('ENOENT'),
+				false,
+				`passwordless LAN ${actionPath} must not leak raw ENOENT error`
+			);
+		}
+		// Plant a saved operation receipt and an unknown process lease (generating assistantNotice with path & PID)
+		// to verify non-local allowlists omit host paths, tokens, logs, poll_url and assistantNotice.
 		const opStateDir = join(root, 'installation.state');
 		await mkdir(opStateDir, { recursive: true });
+		const processLeaseDir = join(root, 'extensions', 'processes');
+		await mkdir(processLeaseDir, { recursive: true });
+		const plantedLeasePid = 999999;
+		const plantedLeaseFile = join(processLeaseDir, `${plantedLeasePid}.json`);
+		await writeFile(
+			plantedLeaseFile,
+			JSON.stringify({
+				pid: process.pid,
+				role: 'mcp',
+				lease_version: 99,
+				instance_id: '12345678-1234-4123-8123-123456789012',
+				secret: 'e'.repeat(64),
+				identity_port: 41235
+			})
+		);
 		const plantedGeneration = '99999999-8888-4777-8666-555555555555';
 		const plantedCommit = 'd'.repeat(40);
+		const plantedPollUrl = 'http://127.0.0.1:41234/status?id=planted';
+		const plantedLogPath = join(opStateDir, 'planted-secret-log.log');
+		const plantedToken = 'f'.repeat(64);
 		await writeFile(
 			join(opStateDir, 'operation.json'),
 			JSON.stringify({
@@ -195,8 +257,8 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 				status: 'restart_failed',
 				check_id: '11111111-2222-4333-8444-555555555555',
 				consumed_check_id: '11111111-2222-4333-8444-555555555555',
-				step: 'Port occupied',
-				error: 'Port occupied',
+				step: `Port occupied token=${plantedToken} log=${plantedLogPath}`,
+				error: `Port occupied at ${root} PID ${plantedLeasePid}`,
 				error_code: 'PORT_OCCUPIED',
 				previous_build: { version: '0.1.7', id: 'dev.000000000000', commit: '0'.repeat(40) },
 				target_build: {
@@ -211,15 +273,26 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 				},
 				original_endpoint: { port, allowLan: true, generation: plantedGeneration },
 				publication: { outcome: 'committed', committed_at: new Date().toISOString() },
-				readiness: { verified: false, error: 'Port occupied', attempts: 2 },
+				readiness: { verified: false, error: `Port occupied ${plantedToken}`, attempts: 2 },
 				live_setup: { pid: process.pid, started_at: new Date().toISOString() },
-				poll_url: 'http://127.0.0.1:41234/status?id=planted',
+				poll_url: plantedPollUrl,
+				log: plantedLogPath,
+				logs: plantedLogPath,
 				started_at: new Date().toISOString(),
 				completed_at: new Date().toISOString()
 			})
 		);
-		const forbiddenRemoteReceiptStrings = [
-			'updateView',
+		const forbiddenAllRemoteStrings = [
+			'assistantNotice',
+			'assistantConnected',
+			'databasePath',
+			'databasePaths',
+			'filePaths',
+			'mcpPath',
+			'configurationToml',
+			'branchSwitch',
+			'deleteDataPaths',
+			'deletionUnavailable',
 			'liveSetupActive',
 			'serverGeneration',
 			'original_endpoint',
@@ -232,7 +305,13 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			'committed_target',
 			'consumed_check_id',
 			plantedGeneration,
-			plantedCommit
+			plantedCommit,
+			plantedPollUrl,
+			plantedLogPath,
+			plantedToken,
+			plantedLeaseFile,
+			String(plantedLeasePid),
+			root
 		];
 		const phoneSettings = await http(lan, '/settings');
 		assert.equal(phoneSettings.status, 200);
@@ -244,7 +323,7 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			false,
 			'remote passwordless Settings HTML excludes updateView'
 		);
-		for (const needle of forbiddenRemoteReceiptStrings) {
+		for (const needle of [...forbiddenAllRemoteStrings, 'updateView']) {
 			assert.equal(
 				phoneSettings.text.includes(needle),
 				false,
@@ -255,13 +334,22 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			headers: { accept: 'application/json' }
 		});
 		assert.equal(phoneData.status, 200);
-		for (const needle of forbiddenRemoteReceiptStrings) {
+		for (const needle of [...forbiddenAllRemoteStrings, 'updateView']) {
 			assert.equal(
 				phoneData.text.includes(needle),
 				false,
 				`remote passwordless framework data excludes ${needle}`
 			);
 		}
+		assert.equal(
+			(
+				await http(lan, '/settings/installation?scope=update', {
+					headers: { accept: 'application/json' }
+				})
+			).status,
+			403,
+			'passwordless LAN is denied scoped update progress'
+		);
 		const localData = await http(local, '/settings/__data.json', {
 			headers: { accept: 'application/json' }
 		});
@@ -270,6 +358,11 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			localData.text.includes('updateView'),
 			true,
 			'authorized loopback framework data includes updateView'
+		);
+		assert.equal(
+			localData.text.includes('assistantNotice'),
+			true,
+			'authorized loopback framework data still includes assistantNotice'
 		);
 		await desktop.goto(local + '/settings#lan', { waitUntil: 'networkidle0' });
 		await desktop.evaluate(() =>
@@ -309,7 +402,11 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 				['/settings?/checkUpdates', {}],
 				['/settings?/startUpdate', { check_id: 'x', confirm: 'true' }],
 				['/settings?/retryUpdateStart', { operation_id: 'x' }],
-				['/settings?/installationOperation', { operation: 'uninstall', confirm: 'true' }]
+				['/settings?/installationOperation', { operation: 'uninstall', confirm: 'true' }],
+				['/settings?/installationOperation', { operation: 'repair' }],
+				['/settings?/branches', {}],
+				['/settings?/branchCompatibility', { ref: 'main' }],
+				['/settings?/switchBranch', { ref: 'main', confirm: 'true' }]
 			])
 				assert.equal(
 					(await http(lan, path, { method: 'POST', fields, headers })).status,
@@ -317,6 +414,11 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 					path
 				);
 			assert.equal((await http(lan, '/settings/installation', { headers })).status, 403);
+			assert.equal((await http(lan, '/settings/installation?view=1', { headers })).status, 403);
+			assert.equal(
+				(await http(lan, '/settings/installation?scope=update', { headers })).status,
+				403
+			);
 			assert.equal((await http(lan, '/health', { headers })).status, 404);
 		};
 		await blockHostControls();
@@ -349,11 +451,21 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			),
 			false
 		);
-		// Signed-in remote Settings HTML and framework data exclude updateView and host update receipt details; Updates remain loopback-only.
+		// Signed-in eligible LAN receives the scoped sanitized updateView while excluding host paths,
+		// tokens, logs, poll_url, assistantNotice, raw receipt fields and host-only actions.
 		assert.equal(
 			await phone.evaluate(() => Boolean(document.querySelector('[data-update-status-region]'))),
+			true,
+			'signed-in eligible LAN renders the scoped update status region'
+		);
+		assert.equal(
+			await phone.evaluate(() =>
+				[...document.querySelectorAll('#updates button')].some((b) =>
+					/Retry start|Repair now|Repair installation/.test(b.textContent || '')
+				)
+			),
 			false,
-			'signed-in remote Settings HTML excludes updateView'
+			'signed-in LAN never renders host-only Retry start or Repair buttons'
 		);
 		const signedInPhoneCookie = (await phone.cookies())
 			.map((c) => `${c.name}=${c.value}`)
@@ -362,8 +474,8 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			headers: { cookie: signedInPhoneCookie }
 		});
 		assert.equal(signedInRemoteHtml.status, 200);
-		assert.equal(signedInRemoteHtml.text.includes('data-update-status-region'), false);
-		for (const needle of forbiddenRemoteReceiptStrings) {
+		assert.equal(signedInRemoteHtml.text.includes('data-update-status-region'), true);
+		for (const needle of forbiddenAllRemoteStrings) {
 			assert.equal(
 				signedInRemoteHtml.text.includes(needle),
 				false,
@@ -374,14 +486,405 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 			headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
 		});
 		assert.equal(signedInRemoteData.status, 200);
-		for (const needle of forbiddenRemoteReceiptStrings) {
+		assert.equal(signedInRemoteData.text.includes('updateView'), true);
+		for (const needle of forbiddenAllRemoteStrings) {
 			assert.equal(
 				signedInRemoteData.text.includes(needle),
 				false,
 				`signed-in remote framework data excludes ${needle}`
 			);
 		}
+		// Scoped update endpoint succeeds for signed-in LAN (passive, no-store, sanitized), while unscoped stays 403.
+		const scopedStatus = await http(lan, '/settings/installation?scope=update', {
+			headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
+		});
+		assert.equal(scopedStatus.status, 200);
+		assert.equal(scopedStatus.headers['cache-control'], 'no-store');
+		for (const needle of forbiddenAllRemoteStrings) {
+			assert.equal(
+				scopedStatus.text.includes(needle),
+				false,
+				`scoped update endpoint excludes ${needle}`
+			);
+		}
+		const scopedJson = JSON.parse(scopedStatus.text);
+		assert.equal(scopedJson.scope, 'lan');
+		assert.equal(scopedJson.state, 'restart_failed');
+		assert.equal(scopedJson.action.kind, 'none');
+		assert.equal(
+			(
+				await http(lan, '/settings/installation', {
+					headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
+				})
+			).status,
+			403,
+			'unscoped progress remains local-only for signed-in LAN'
+		);
+		assert.equal(
+			(
+				await http(lan, '/settings/installation?view=1', {
+					headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
+				})
+			).status,
+			403,
+			'local view=1 endpoint remains local-only for signed-in LAN'
+		);
+		// Negative write checks on signed-in LAN: missing/null/cross-origin Origin, extra startUpdate fields, remote maintenance controls.
+		for (const [actionPath, fields] of [
+			['/settings?/checkUpdates', {}],
+			['/settings?/startUpdate', { check_id: 'x', confirm: 'true' }]
+		]) {
+			for (const badOrigin of [undefined, 'null', 'http://evil.example']) {
+				const hdrs = { cookie: signedInPhoneCookie };
+				if (badOrigin !== undefined) hdrs.origin = badOrigin;
+				assert.equal(
+					(await http(lan, actionPath, { method: 'POST', fields, headers: hdrs })).status,
+					403,
+					`signed-in LAN ${actionPath} denies origin ${String(badOrigin)}`
+				);
+			}
+		}
+		assert.equal(
+			(
+				await http(lan, '/settings?/startUpdate', {
+					method: 'POST',
+					fields: { check_id: 'x', confirm: 'true', server_generation: 'forged' },
+					headers: { cookie: signedInPhoneCookie, origin: lan }
+				})
+			).status,
+			400,
+			'LAN startUpdate rejects fields other than check_id and confirm'
+		);
+		for (const [path, fields] of [
+			['/settings?/lan', { operation: 'disable' }],
+			['/settings?/password', { operation: 'timeout', hours: '2' }],
+			['/settings?/serverControl', { operation: 'stop', confirm: 'true' }],
+			['/settings?/loginStartup', {}],
+			['/settings?/openFolder', {}],
+			['/settings?/retryUpdateStart', { operation_id: 'x' }],
+			['/settings?/installationOperation', { operation: 'repair' }],
+			['/settings?/installationOperation', { operation: 'uninstall', confirm: 'true' }],
+			['/settings?/branches', {}],
+			['/settings?/switchBranch', { ref: 'main', confirm: 'true' }]
+		]) {
+			assert.equal(
+				(
+					await http(lan, path, {
+						method: 'POST',
+						fields,
+						headers: { cookie: signedInPhoneCookie, origin: lan }
+					})
+				).status,
+				403,
+				`signed-in LAN denies host-only ${path}`
+			);
+		}
+		// Expired/revoked session is denied with 401 on scoped status and update actions.
+		for (const [method, path, fields] of [
+			['GET', '/settings/installation?scope=update', undefined],
+			['POST', '/settings?/checkUpdates', {}],
+			['POST', '/settings?/startUpdate', { check_id: 'x', confirm: 'true' }]
+		]) {
+			const unauth = await http(lan, path, {
+				method,
+				fields,
+				headers: { origin: lan, accept: 'application/json' }
+			});
+			assert.equal(unauth.status, 401, `unauthenticated LAN ${path} returns 401`);
+			assert.equal(unauth.headers['x-saturday-auth'], 'required');
+		}
+		// Unknown UUIDs on signed-in LAN backup/restore actions also omit host filesystem paths.
+		for (const [actionPath, fields] of [
+			['/settings?/fileRestore', { restore_id: unknownUuid, confirm: 'true' }],
+			['/settings?/prepare', { backup_id: `files:${unknownUuid}` }]
+		]) {
+			const res = await http(lan, actionPath, {
+				method: 'POST',
+				fields,
+				headers: {
+					cookie: signedInPhoneCookie,
+					origin: lan,
+					accept: 'application/json',
+					'x-sveltekit-action': 'true'
+				}
+			});
+			assert.equal(res.status, 200);
+			const parsed = JSON.parse(res.text);
+			assert.equal(parsed.type, 'failure');
+			assert.equal(parsed.status, 400);
+			assert.equal(
+				res.text.includes(root),
+				false,
+				`signed-in LAN ${actionPath} must not leak data root path`
+			);
+			assert.equal(
+				res.text.includes('ENOENT'),
+				false,
+				`signed-in LAN ${actionPath} must not leak raw ENOENT error`
+			);
+		}
+		// Page load (SSR HTML and __data.json) over signed-in LAN preserves coded failure reasons (no double filtering).
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef',
+				revision: 4,
+				installation_id: setup.installation_id,
+				operation: 'update',
+				status: 'failed',
+				error_code: 'DRAIN_TIMEOUT',
+				step: `Active work timed out at ${root}`,
+				error: `Active work timed out at ${root} ${plantedToken}`,
+				started_at: new Date().toISOString(),
+				completed_at: new Date().toISOString()
+			})
+		);
+		const codedHtml = await http(lan, '/settings', {
+			headers: { cookie: signedInPhoneCookie }
+		});
+		assert.equal(codedHtml.status, 200);
+		assert.equal(
+			codedHtml.text.includes('Active work did not finish in time'),
+			true,
+			'signed-in LAN SSR HTML keeps coded DRAIN_TIMEOUT failure title'
+		);
+		assert.equal(
+			codedHtml.text.includes('Update failed'),
+			false,
+			'signed-in LAN SSR HTML must not collapse coded failure to generic Update failed'
+		);
+		assert.equal(codedHtml.text.includes(root), false);
+		assert.equal(codedHtml.text.includes(plantedToken), false);
+		const codedData = await http(lan, '/settings/__data.json', {
+			headers: { cookie: signedInPhoneCookie, accept: 'application/json' }
+		});
+		assert.equal(codedData.status, 200);
+		assert.equal(
+			codedData.text.includes('Active work did not finish in time'),
+			true,
+			'signed-in LAN __data.json keeps coded DRAIN_TIMEOUT failure title'
+		);
+		assert.equal(
+			codedData.text.includes('Update failed'),
+			false,
+			'signed-in LAN __data.json must not collapse coded failure to generic Update failed'
+		);
+		assert.equal(codedData.text.includes(root), false);
+		assert.equal(codedData.text.includes(plantedToken), false);
+		// Authenticated LAN update journey: active polling, refresh, network loss, fenced 409 sign-in, and return to saved receipt.
+		await rm(plantedLeaseFile, { force: true });
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: '11111111-2222-4333-8444-555555555556',
+				revision: 2,
+				installation_id: setup.installation_id,
+				pid: process.pid,
+				operation: 'update',
+				status: 'backing_up',
+				step: 'Capturing verified database, files and extension recovery',
+				started_at: new Date().toISOString()
+			})
+		);
+		await phone.goto(lan + '/settings?lan_poll=1#updates', { waitUntil: 'domcontentloaded' });
+		await phone.waitForFunction(() =>
+			document
+				.querySelector('#updates')
+				?.textContent?.includes('Capturing verified database, files and extension recovery')
+		);
+		// Refresh preserves active status.
+		await phone.reload({ waitUntil: 'domcontentloaded' });
+		await phone.waitForFunction(() =>
+			document
+				.querySelector('#updates')
+				?.textContent?.includes('Capturing verified database, files and extension recovery')
+		);
+		// Intercept poll to simulate network loss (retains last confirmed step) followed by 401 -> /signin?next=%2Fsettings%23updates.
+		let lanPollMode = 'drop';
+		await phone.setRequestInterception(true);
+		const onPhoneRequest = (req) => {
+			if (req.url().includes('/settings/installation?scope=update')) {
+				if (lanPollMode === 'drop') return req.abort('failed');
+				if (lanPollMode === 'unauth') {
+					return req.respond({
+						status: 401,
+						headers: { 'content-type': 'application/json', 'x-saturday-auth': 'required' },
+						body: JSON.stringify({ auth_required: true })
+					});
+				}
+			}
+			return req.continue();
+		};
+		phone.on('request', onPhoneRequest);
+		await phone.waitForFunction(() =>
+			document
+				.querySelector('#updates')
+				?.textContent?.includes('Connection lost while checking status')
+		);
+		assert.ok(
+			await phone.$eval('#updates', (el) =>
+				el.textContent.includes('Capturing verified database, files and extension recovery')
+			),
+			'network loss retains last confirmed step'
+		);
+		// Now clear session cookies (simulating server restart / session expiration) and restore network:
+		// the real server returns 401 on /settings/installation?scope=update -> navigates to /signin?next=%2Fsettings%23updates.
+		const maintPath = join(root, 'server.state', 'maintenance.json');
+		await writeFile(
+			maintPath,
+			JSON.stringify({
+				format: 'saturday.maintenance',
+				version: 1,
+				installation_id: setup.installation_id,
+				pid: process.pid,
+				token: 'c'.repeat(64),
+				persistent: false,
+				operation_id: '11111111-2222-4333-8444-555555555556',
+				phase: 'drain',
+				started_at: new Date().toISOString()
+			})
+		);
+		await phone.deleteCookie(...(await phone.cookies()));
+		phone.off('request', onPhoneRequest);
+		await phone.setRequestInterception(false);
+		await phone.waitForFunction(() => location.pathname === '/signin', { timeout: 10000 });
+		await phone.waitForSelector('#signin-password');
+		assert.equal(
+			new URL(phone.url()).searchParams.get('next'),
+			'/settings#updates',
+			'sign-in preserves safe relative Settings return'
+		);
+		// Submit while fenced -> HTTP 409 + Updating, keeping the safe return path.
+		// Wrong-origin and missing-origin enhanced POSTs while fenced must return HTTP 403, not 409, and issue no session.
+		for (const badOrigin of [undefined, 'http://evil.example']) {
+			const hdrs = {
+				accept: 'application/json',
+				'x-sveltekit-action': 'true'
+			};
+			if (badOrigin !== undefined) hdrs.origin = badOrigin;
+			const res = await http(lan, '/signin', {
+				method: 'POST',
+				fields: { password: '7' },
+				headers: hdrs
+			});
+			assert.equal(
+				res.status,
+				403,
+				`fenced enhanced sign-in with origin ${String(badOrigin)} returns HTTP 403, not HTTP 409`
+			);
+			assert.equal((res.headers['set-cookie'] ?? []).length, 0);
+		}
+		await phone.type('#signin-password', '7');
+		const [fencedResponse] = await Promise.all([
+			phone.waitForResponse((r) => r.url().includes('/signin') && r.request().method() === 'POST'),
+			phone.click('button[type="submit"]')
+		]);
+		assert.equal(fencedResponse.status(), 409, 'fenced sign-in POST returns HTTP 409');
+		await phone.waitForFunction(() => document.body.innerText.includes('Updating'));
+		assert.equal(
+			new URL(phone.url()).searchParams.get('next'),
+			'/settings#updates',
+			'safe return path is retained after fenced 409'
+		);
+		// Lift the fence and persist the completed update receipt. First verify a network error does NOT show Updating.
+		await rm(maintPath, { force: true });
+		await phone.setRequestInterception(true);
+		const onDropSignin = (req) => {
+			if (req.url().includes('/signin') && req.method() === 'POST') {
+				return req.abort('failed');
+			}
+			return req.continue();
+		};
+		phone.on('request', onDropSignin);
+		await phone.click('button[type="submit"]');
+		await phone.waitForFunction(() => document.body.innerText.includes('Could not reach Saturday'));
+		assert.equal(
+			await phone.evaluate(() => document.body.innerText.includes('Updating')),
+			false,
+			'network error on sign-in must not display Updating'
+		);
+		phone.off('request', onDropSignin);
+		await phone.setRequestInterception(false);
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: '11111111-2222-4333-8444-555555555556',
+				revision: 5,
+				installation_id: setup.installation_id,
+				operation: 'update',
+				status: 'complete',
+				step: 'Installation ready',
+				started_at: new Date().toISOString(),
+				completed_at: new Date().toISOString()
+			})
+		);
+		await phone.click('button[type="submit"]');
+		await phone.waitForFunction(() => location.pathname === '/settings');
+		await phone.waitForNetworkIdle();
+		await phone.waitForFunction(() =>
+			document.querySelector('#updates')?.textContent?.includes('Update ready')
+		);
 		await rm(join(opStateDir, 'operation.json'), { force: true });
+		// Verify actionable LAN update form sends only check_id + confirm and a lost POST never repeats Start.
+		const actionableCheckId = '22222222-3333-4444-8555-666666666666';
+		const liveDescriptor = JSON.parse(await readFile(setup.descriptor_path, 'utf8'));
+		await writeFile(
+			join(opStateDir, 'check.json'),
+			JSON.stringify({
+				format: 'saturday.update-check',
+				version: 1,
+				purpose: 'update',
+				id: actionableCheckId,
+				installation_id: setup.installation_id,
+				checked_at: new Date().toISOString(),
+				installed: liveDescriptor.build,
+				installed_version: '0.1.8',
+				local: { dirty: false, fingerprint: '2'.repeat(64) },
+				target: {
+					kind: 'release',
+					release: '0.1.9',
+					version: '0.1.9',
+					commit: '3'.repeat(40),
+					available: true,
+					url: 'https://github.com/kennysantanu/saturday/releases/tag/v0.1.9',
+					notes: 'LAN release test notes',
+					requirements: { strict_port_api: 1, installation_api: 1, access_api: 1, lan_api: 1 }
+				}
+			})
+		);
+		await phone.goto(lan + '/settings?lan_start=1#updates', { waitUntil: 'networkidle0' });
+		const startFormFields = await phone.$eval('#update-saturday', (form) =>
+			[...form.querySelectorAll('input[name]')].map((el) => el.getAttribute('name')).sort()
+		);
+		assert.deepEqual(
+			startFormFields,
+			['check_id', 'confirm'],
+			'LAN startUpdate form submits only check_id and confirm'
+		);
+		let startPosts = 0;
+		await phone.setRequestInterception(true);
+		const onLostStart = (req) => {
+			if (req.url().includes('?/startUpdate') && req.method() === 'POST') {
+				startPosts += 1;
+				return req.abort('failed');
+			}
+			return req.continue();
+		};
+		phone.on('request', onLostStart);
+		await phone.locator('#updates button::-p-text(Update Saturday)').click();
+		await phone.waitForSelector('button[form="update-saturday"]', { visible: true });
+		await phone.click('button[form="update-saturday"]');
+		await phone.waitForNetworkIdle({ idleTime: 300 });
+		phone.off('request', onLostStart);
+		await phone.setRequestInterception(false);
+		assert.equal(startPosts, 1, 'a lost startUpdate POST response never triggers a repeated Start');
+		await rm(join(opStateDir, 'check.json'), { force: true });
 		assert.equal(
 			await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
 			true
@@ -459,6 +962,50 @@ test('LAN opt-in, pending restart, all password modes, actual network origins, a
 		assert.equal((await status()).effective_allow_lan, true);
 		assert.equal((await status()).saved_allow_lan, false);
 		assert.equal((await http(lan, '/signin')).status, 200);
+		// Saved/effective LAN mismatch (saved false, running true) revokes LAN update access immediately.
+		await phone.goto(lan + '/signin?next=%2Fsettings%23updates', { waitUntil: 'networkidle0' });
+		await phone.type('#signin-password', '7');
+		await phone.click('button[type="submit"]');
+		await phone.waitForFunction(() => location.pathname === '/settings');
+		await phone.waitForNetworkIdle();
+		assert.equal(
+			await phone.evaluate(() => Boolean(document.querySelector('[data-update-status-region]'))),
+			false,
+			'saved/effective LAN mismatch removes updateView from signed-in LAN Settings'
+		);
+		const mismatchCookie = (await phone.cookies()).map((c) => `${c.name}=${c.value}`).join('; ');
+		assert.equal(
+			(
+				await http(lan, '/settings/installation?scope=update', {
+					headers: { cookie: mismatchCookie, accept: 'application/json' }
+				})
+			).status,
+			403,
+			'saved/effective LAN mismatch denies scoped update progress'
+		);
+		assert.equal(
+			(
+				await http(lan, '/settings?/checkUpdates', {
+					method: 'POST',
+					fields: {},
+					headers: { cookie: mismatchCookie, origin: lan }
+				})
+			).status,
+			403,
+			'saved/effective LAN mismatch denies checkUpdates'
+		);
+		assert.equal(
+			(
+				await http(lan, '/settings?/startUpdate', {
+					method: 'POST',
+					fields: { check_id: 'x', confirm: 'true' },
+					headers: { cookie: mismatchCookie, origin: lan }
+				})
+			).status,
+			403,
+			'saved/effective LAN mismatch denies startUpdate'
+		);
+		await desktop.bringToFront();
 		await desktop.click('#lan-restart button');
 		await waitFor(async () => (await status()).effective_allow_lan === false);
 		await desktop.waitForFunction(() => location.pathname === '/signin');

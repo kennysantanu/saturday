@@ -1229,7 +1229,35 @@ export async function executeOperation(
 						);
 					}
 				};
+				const assertSavedAccessAtCutover = () => {
+					const savedAccess = readAccessSettings();
+					const latestServer = serverSummary();
+					if (
+						latestServer.managed &&
+						Boolean(savedAccess.allow_lan) !== Boolean(latestServer.allow_lan)
+					) {
+						throw branchError(
+							'LAN_RESTART_REQUIRED',
+							'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
+						);
+					}
+					if (state.initiated_by === 'lan') {
+						if (!savedAccess.allow_lan || !savedAccess.password) {
+							throw branchError(
+								'LAN_ACCESS_REVOKED',
+								'Saved LAN or password access changed before updating. Review access settings on the server computer and check again.'
+							);
+						}
+						if (latestServer.managed && !latestServer.allow_lan) {
+							throw branchError(
+								'LAN_RESTART_REQUIRED',
+								'Saved LAN access differs from the running server. Restart Saturday in Server settings before updating so network access does not change unexpectedly.'
+							);
+						}
+					}
+				};
 				assertExpectedGeneration();
+				assertSavedAccessAtCutover();
 				const verifiedMcp = new Map();
 				for (const entry of preStagePreflight?.capableMcp ?? []) {
 					verifiedMcp.set(`${entry.pid}:${entry.instance_id}`, entry);
@@ -1353,6 +1381,10 @@ export async function executeOperation(
 						}
 					}
 				});
+
+				// Recheck generation and saved access under the fence right before retiring any runtime.
+				assertExpectedGeneration();
+				assertSavedAccessAtCutover();
 
 				// Retire all verified MCP runtimes under the non-persistent fence.
 				const retireTargets = (quietResult.capableMcp || []).map(({ pid, instance_id }) => ({

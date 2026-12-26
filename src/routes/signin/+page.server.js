@@ -12,6 +12,14 @@ export function load({ url }) {
 export const actions = {
 	default: async (event) => {
 		if (!sameOrigin(event)) return fail(403, { loginError: 'Sign in from this Saturday page.' });
+		const next = safeReturnPath(event.url.searchParams.get('next'));
+		if (event.locals.maintenanceBusy) {
+			event.locals.fencedSignin = true;
+			return fail(409, {
+				updating: true,
+				next
+			});
+		}
 		try {
 			const values = await accessForm(event.request),
 				settings = readAccessSettings();
@@ -25,6 +33,6 @@ export const actions = {
 				loginError: e.status ? e.message : 'Sign-in is unavailable. Try again later.'
 			});
 		}
-		redirect(303, safeReturnPath(event.url.searchParams.get('next')));
+		redirect(303, next);
 	}
 };

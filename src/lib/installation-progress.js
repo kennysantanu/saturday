@@ -18,9 +18,45 @@ export const uninstallStoppedStep =
 	'Saturday has stopped to finish uninstalling. This page will not reload. Your data and backups are kept unless you chose to delete them.';
 export const timeoutError =
 	'Progress timed out. Inspect the installation log or run the installation status command; do not repeat an uncertain operation.';
+export const statusUnavailableMessage =
+	'Saturday is not responding on this address. Use an already configured host-admin connection on the server computer for status, Retry start or Repair.';
+export const lanAccessUnavailableMessage =
+	'LAN update status is no longer available from this browser because LAN access or password login changed on the server computer. Check status on the server computer.';
+export const signinUpdateReturnUrl = `/signin?next=${encodeURIComponent('/settings#updates')}`;
 
 const isActive = (operation) =>
 	activeInstallationStates.includes(operation?.status) && !operation?.error;
+
+function normalizeLanPayload(payload, current) {
+	if (!payload || typeof payload !== 'object') return payload;
+	if (typeof payload.state === 'string' && 'action' in payload) {
+		const op = payload.operation;
+		const status =
+			op?.status ??
+			(payload.state === 'restarting'
+				? 'restarting'
+				: payload.state === 'updating'
+					? 'staging'
+					: payload.state === 'ready'
+						? 'complete'
+						: payload.state === 'restart_failed'
+							? 'restart_failed'
+							: payload.state === 'recovery_required'
+								? 'recovery_required'
+								: 'failed');
+		return {
+			id: op?.id ?? current?.id ?? 'lan-update',
+			revision: op?.revision ?? current?.revision ?? 1,
+			operation: op?.operation ?? current?.operation ?? 'update',
+			status,
+			step: op?.step || payload.step || payload.reason || '',
+			started_at: op?.startedAt ?? current?.started_at ?? null,
+			completed_at: op?.completedAt ?? null,
+			update_view: payload
+		};
+	}
+	return payload;
+}
 
 /**
  * Discards stale or out-of-order status responses using operation ID, revision, and request sequence.
@@ -119,6 +155,7 @@ async function healthGeneration(request) {
  * @param {object} options
  * @param {any} options.initial operation status from the server
  * @param {boolean} options.passwordLogin
+ * @param {'local' | 'lan'} [options.scope]
  * @param {(path: string) => Promise<{ok: boolean, status: number, json: () => Promise<any>}>} options.request
  *   fetch-like; must reject on network errors and time out on its own
  * @param {(url: string) => void} options.navigate
@@ -128,11 +165,14 @@ async function healthGeneration(request) {
  * @param {() => number} [options.now]
  * @param {number} [options.timeoutMs]
  * @param {number} [options.intervalMs]
+ * @param {number} [options.maxBackoffMs]
+ * @param {number} [options.downtimeUnavailableMs]
  * @param {number} [options.connectionLossThreshold]
  */
 export async function pollInstallationProgress({
 	initial,
 	passwordLogin,
+	scope = 'local',
 	request,
 	navigate,
 	report,
@@ -141,14 +181,19 @@ export async function pollInstallationProgress({
 	now = Date.now,
 	timeoutMs = 30 * 60 * 1000,
 	intervalMs = 750,
+	maxBackoffMs = 8000,
+	downtimeUnavailableMs = 90 * 1000,
 	connectionLossThreshold = 2
 }) {
 	const guard = createProgressGuard(initial);
 	let operation = initial,
 		uiStopped = false,
 		lastConfirmedStep = initial?.step || '',
-		consecutiveFailures = 0;
-	const generation = passwordLogin ? await healthGeneration(request) : null;
+		consecutiveFailures = 0,
+		downtimeStartedAt = null,
+		statusUnavailable = false,
+		currentDelay = intervalMs;
+	const generation = scope === 'local' && passwordLogin ? await healthGeneration(request) : null;
 	const deadline = now() + timeoutMs;
 	const applyIncoming = (incoming, seq) => {
 		if (!guard.accept(incoming, seq)) return false;
@@ -157,6 +202,71 @@ export async function pollInstallationProgress({
 		consecutiveFailures = 0;
 		return true;
 	};
+	if (scope === 'lan') {
+		while (!cancelled() && now() < deadline) {
+			const lost = consecutiveFailures >= 1 || statusUnavailable;
+			report({
+				...operation,
+				step: lost ? lastConfirmedStep || operation.step : operation.step,
+				lastConfirmedStep,
+				connectionLost: lost,
+				statusUnavailable
+			});
+			if (!isActive(operation)) return;
+			await wait(currentDelay);
+			if (cancelled()) return;
+			const seq = guard.begin();
+			let response = null;
+			try {
+				response = await request('/settings/installation?scope=update');
+			} catch {
+				/* Network error or listener stopped during restart. */
+			}
+			if (response?.ok) {
+				const raw = await response.json();
+				const incoming = normalizeLanPayload(raw, operation);
+				downtimeStartedAt = null;
+				statusUnavailable = false;
+				consecutiveFailures = 0;
+				currentDelay = intervalMs;
+				applyIncoming(incoming, seq);
+				continue;
+			}
+			if (response?.status === 401) {
+				navigate(signinUpdateReturnUrl);
+				return;
+			}
+			if (response?.status === 403) {
+				statusUnavailable = true;
+				report({
+					...operation,
+					update_view: null,
+					step: lastConfirmedStep || operation.step,
+					lastConfirmedStep,
+					connectionLost: false,
+					statusUnavailable: true,
+					accessDenied: true,
+					statusUnavailableMessage: lanAccessUnavailableMessage
+				});
+				return;
+			}
+			consecutiveFailures += 1;
+			if (downtimeStartedAt === null) downtimeStartedAt = now();
+			if (now() - downtimeStartedAt >= downtimeUnavailableMs) statusUnavailable = true;
+			currentDelay = Math.min(maxBackoffMs, currentDelay * 2);
+		}
+		if (!cancelled()) {
+			report({
+				...operation,
+				update_view: null,
+				step: lastConfirmedStep || operation.step,
+				lastConfirmedStep,
+				connectionLost: true,
+				statusUnavailable: true
+			});
+		}
+		return;
+	}
 	while (!cancelled() && now() < deadline) {
 		if (!uiStopped) {
 			report(

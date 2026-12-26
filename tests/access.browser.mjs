@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createServer } from 'node:net';
@@ -306,6 +307,68 @@ test('browser password controls, responsive sign-in and expired-write draft pres
 				(document.body.innerText.includes('Session expired — sign in, then retry') &&
 					getComputedStyle(document.querySelector('.app-shell')).visibility === 'hidden')
 		);
+		step = 'fenced sign-in 409 shows Updating and returns to Settings receipt once fence clears';
+		const opStateDir = join(root, 'installation.state');
+		await mkdir(opStateDir, { recursive: true });
+		await writeFile(
+			join(opStateDir, 'operation.json'),
+			JSON.stringify({
+				format: 'saturday.operation',
+				version: 1,
+				id: randomUUID(),
+				revision: 4,
+				installation_id: setup.installation_id,
+				operation: 'update',
+				status: 'complete',
+				step: 'Installation ready',
+				started_at: new Date().toISOString(),
+				completed_at: new Date().toISOString()
+			})
+		);
+		const maintPath = join(root, 'server.state/maintenance.json');
+		await writeFile(
+			maintPath,
+			JSON.stringify({
+				format: 'saturday.maintenance',
+				version: 1,
+				installation_id: setup.installation_id,
+				pid: process.pid,
+				token: 'b'.repeat(64),
+				persistent: false,
+				operation_id: randomUUID(),
+				phase: 'drain',
+				started_at: new Date().toISOString()
+			})
+		);
+		const fencedPage = await browser.newPage();
+		fencedPage.on('pageerror', (error) => errors.push(error.message));
+		await fencedPage.setViewport({ width: 390, height: 844 });
+		await fencedPage.goto(base + '/signin?next=%2Fsettings%23updates', {
+			waitUntil: 'networkidle0'
+		});
+		await fencedPage.type('#signin-password', password);
+		const [fencedRes] = await Promise.all([
+			fencedPage.waitForResponse(
+				(r) => r.url().includes('/signin') && r.request().method() === 'POST'
+			),
+			fencedPage.click('button[type="submit"]')
+		]);
+		assert.equal(fencedRes.status(), 409);
+		await fencedPage.waitForFunction(() => document.body.innerText.includes('Updating'));
+		assert.equal(
+			new URL(fencedPage.url()).searchParams.get('next'),
+			'/settings#updates',
+			'fenced 409 preserves safe return path'
+		);
+		await rm(maintPath, { force: true });
+		await fencedPage.click('button[type="submit"]');
+		await fencedPage.waitForFunction(() => location.pathname === '/settings');
+		await fencedPage.waitForNetworkIdle();
+		await fencedPage.waitForFunction(() =>
+			document.querySelector('#updates')?.textContent?.includes('Update ready')
+		);
+		await fencedPage.close();
+		await rm(join(opStateDir, 'operation.json'), { force: true });
 		assert.deepEqual(errors, []);
 	} catch (error) {
 		console.error({ step });

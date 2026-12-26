@@ -16,10 +16,17 @@ import {
 } from '$lib/server/access-auth.js';
 import { withAccessChange } from '$lib/server/access-admin.js';
 import { networkSummary } from '$lib/server/server-lifecycle.js';
+import { sanitizeLanAccess, sanitizeLanNetwork } from '$lib/server/settings-filter.js';
 import { fail, redirect } from '@sveltejs/kit';
 export function loadAccess(event) {
 	const access = event.locals.access;
 	const network = networkSummary(readAccessSettings(), Number(event.url.port || 80));
+	if (!access?.local) {
+		return {
+			access: sanitizeLanAccess(access),
+			network: sanitizeLanNetwork(network)
+		};
+	}
 	return { access, network };
 }
 export const accessActions = {

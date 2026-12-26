@@ -1,7 +1,16 @@
 import { randomBytes, scrypt as derive, timingSafeEqual, createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { getInstallation } from './installation.js';
-import { AccessError, accessCookieName, readAccessSettings } from './access-settings.js';
+import {
+	AccessError,
+	accessCookieName,
+	localBrowser,
+	readAccessSettings,
+	sameOrigin
+} from './access-settings.js';
+import { allowedLanHost, allowedRequestHost } from './access-network.js';
+import { networkSummary, validServerSession } from './server-lifecycle.js';
 const scrypt = promisify(derive);
 let hashing = 0;
 const tokenHash = (token) => createHash('sha256').update(token).digest('hex');
@@ -144,4 +153,301 @@ export async function checkPassword(password, address, settings = readAccessSett
 	const valid = await verifyPassword(password, settings.password);
 	if (valid) state.attempts.delete(key);
 	return valid;
+}
+
+export class UpdateCheckLimiter {
+	constructor({
+		now = () => Date.now(),
+		lanWindowMs = 60 * 1000,
+		lanClientLimit = 6,
+		lanGlobalWindowMs = 15 * 60 * 1000,
+		lanGlobalLimit = 20,
+		localWindowMs = 60 * 1000,
+		localLimit = 30,
+		maxClients = 256
+	} = {}) {
+		this.now = now;
+		this.lanWindowMs = lanWindowMs;
+		this.lanClientLimit = lanClientLimit;
+		this.lanGlobalWindowMs = lanGlobalWindowMs;
+		this.lanGlobalLimit = lanGlobalLimit;
+		this.localWindowMs = localWindowMs;
+		this.localLimit = localLimit;
+		this.maxClients = maxClients;
+		this.active = 0;
+		this.clients = new Map();
+		this.lanGlobal = [];
+		this.localHits = [];
+	}
+	reserve(address, scope = 'lan') {
+		if (this.active >= 1) throw new AccessError('An update check is already running.', 429);
+		const now = this.now();
+		if (scope === 'lan') {
+			this.lanGlobal = this.lanGlobal.filter((t) => now - t < this.lanGlobalWindowMs);
+			if (this.lanGlobal.length >= this.lanGlobalLimit)
+				throw new AccessError('Too many update checks. Try again shortly.', 429);
+			for (const [key, hits] of this.clients) {
+				const fresh = hits.filter((t) => now - t < this.lanWindowMs);
+				if (fresh.length) this.clients.set(key, fresh);
+				else this.clients.delete(key);
+			}
+			const key = createHash('sha256')
+				.update(String(address || ''))
+				.digest('hex');
+			const hits = this.clients.get(key) ?? [];
+			if (!this.clients.has(key) && this.clients.size >= this.maxClients)
+				throw new AccessError('Update checks are busy. Try again later.', 429);
+			if (hits.length >= this.lanClientLimit)
+				throw new AccessError('Too many update checks. Try again shortly.', 429);
+			hits.push(now);
+			this.clients.set(key, hits);
+			this.lanGlobal.push(now);
+		} else {
+			this.localHits = this.localHits.filter((t) => now - t < this.localWindowMs);
+			if (this.localHits.length >= this.localLimit)
+				throw new AccessError('Too many update checks. Try again shortly.', 429);
+			this.localHits.push(now);
+		}
+		this.active += 1;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.active = Math.max(0, this.active - 1);
+		};
+	}
+}
+
+const checkLimiters = new Map();
+export function reserveUpdateCheck(
+	address,
+	{ scope = 'lan', installationId = getInstallation().installation_id } = {}
+) {
+	let limiter = checkLimiters.get(installationId);
+	if (!limiter) {
+		limiter = new UpdateCheckLimiter();
+		checkLimiters.set(installationId, limiter);
+	}
+	return limiter.reserve(address, scope);
+}
+
+export function updateAccess(
+	event,
+	{
+		write = false,
+		settings: explicitSettings,
+		network: explicitNetwork,
+		installation: explicitInstallation,
+		interfaces,
+		runningAllowLan
+	} = {}
+) {
+	if (write && !sameOrigin(event)) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'origin'
+		};
+	}
+	const installation = explicitInstallation ?? getInstallation();
+	const settings = explicitSettings ?? readAccessSettings(installation);
+	const port = Number(event.url.port || (event.url.protocol === 'https:' ? 443 : 80));
+	const host = event.request.headers.get('host');
+	const local = localBrowser(event);
+
+	if (local) {
+		if (!allowedRequestHost(host, port, false, interfaces)) {
+			return {
+				allowed: false,
+				scope: 'none',
+				local: true,
+				authenticated: false,
+				status: 403,
+				authRequired: false,
+				reason: 'host'
+			};
+		}
+		let parsedHost;
+		try {
+			parsedHost = new URL(`http://${host}`);
+		} catch {
+			parsedHost = null;
+		}
+		if (!parsedHost || parsedHost.hostname !== event.url.hostname) {
+			return {
+				allowed: false,
+				scope: 'none',
+				local: true,
+				authenticated: false,
+				status: 403,
+				authRequired: false,
+				reason: 'host'
+			};
+		}
+		const hasControl = validServerSession(
+			event.cookies.get(accessCookieName('control', installation))
+		);
+		if (!hasControl) {
+			return {
+				allowed: false,
+				scope: 'none',
+				local: true,
+				authenticated: false,
+				status: 403,
+				authRequired: false,
+				reason: 'control_cookie'
+			};
+		}
+		if (settings.password) {
+			const sessionOk = authState(settings).store.valid(
+				event.cookies.get(accessCookieName('login', installation)),
+				settings.idle_timeout_seconds,
+				false
+			);
+			if (!sessionOk) {
+				return {
+					allowed: false,
+					scope: 'none',
+					local: true,
+					authenticated: false,
+					status: 401,
+					authRequired: true,
+					reason: 'session'
+				};
+			}
+		}
+		return {
+			allowed: true,
+			scope: 'local',
+			local: true,
+			authenticated: true,
+			status: 200,
+			authRequired: false,
+			reason: 'ok'
+		};
+	}
+
+	if (!installation?.descriptor_path) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'setup_required'
+		};
+	}
+	const clientAddress =
+		typeof event.getClientAddress === 'function' ? event.getClientAddress() : '';
+	if (typeof clientAddress !== 'string' || isIP(clientAddress) === 0) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'client_address'
+		};
+	}
+	if (!allowedLanHost(host, port, interfaces)) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'host'
+		};
+	}
+	let parsedHost;
+	try {
+		parsedHost = new URL(`http://${host}`);
+	} catch {
+		parsedHost = null;
+	}
+	if (!parsedHost || parsedHost.hostname !== event.url.hostname) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'host'
+		};
+	}
+	let network = explicitNetwork;
+	if (network === undefined) {
+		try {
+			network = networkSummary(settings, port);
+		} catch {
+			network = null;
+		}
+	}
+	const effectiveRunning =
+		runningAllowLan !== undefined
+			? Boolean(runningAllowLan)
+			: process.env.SATURDAY_RUNNING_ALLOW_LAN === 'true';
+	if (
+		settings.allow_lan !== true ||
+		network?.saved_allow_lan !== true ||
+		network?.effective_allow_lan !== true ||
+		!effectiveRunning ||
+		network?.restart_required === true ||
+		network?.managed !== true
+	) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'lan_unavailable'
+		};
+	}
+	// validLogin succeeds when password login is off, so require explicit password login enabled first.
+	if (!settings.password) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 403,
+			authRequired: false,
+			reason: 'password_required'
+		};
+	}
+	const sessionOk = authState(settings).store.valid(
+		event.cookies.get(accessCookieName('login', installation)),
+		settings.idle_timeout_seconds,
+		false
+	);
+	if (!sessionOk) {
+		return {
+			allowed: false,
+			scope: 'none',
+			local: false,
+			authenticated: false,
+			status: 401,
+			authRequired: true,
+			reason: 'session'
+		};
+	}
+	return {
+		allowed: true,
+		scope: 'lan',
+		local: false,
+		authenticated: true,
+		status: 200,
+		authRequired: false,
+		reason: 'ok'
+	};
 }

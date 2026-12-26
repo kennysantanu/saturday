@@ -141,7 +141,8 @@ export function localBrowser(event) {
 	);
 }
 export function sameOrigin(event) {
-	return event.request.headers.get('origin') === event.url.origin;
+	const origin = event.request.headers.get('origin');
+	return typeof origin === 'string' && origin !== 'null' && origin === event.url.origin;
 }
 export async function accessForm(request) {
 	const reader = request.body?.getReader();

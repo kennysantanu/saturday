@@ -158,10 +158,23 @@ export async function handle({ event, resolve }) {
 		try {
 			return await withResponseServerActivity(() => resolve(event));
 		} catch (e) {
-			if (e.code === 'BUSY')
+			if (e.code === 'BUSY') {
+				if (path === '/signin' && event.request.method === 'POST') {
+					event.locals.maintenanceBusy = true;
+					const busyResponse = await resolve(event);
+					if (event.locals.fencedSignin && busyResponse.status === 200) {
+						return new Response(busyResponse.body, {
+							status: 409,
+							headers: busyResponse.headers
+						});
+					}
+					return busyResponse;
+				}
 				return new Response('Saturday is stopping or restarting. Retry when ready.', {
-					status: 409
+					status: 409,
+					headers: { 'cache-control': 'no-store' }
 				});
+			}
 			throw e;
 		}
 	}

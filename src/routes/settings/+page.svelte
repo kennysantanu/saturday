@@ -89,7 +89,11 @@
 	];
 	const sections = sectionGroups.flatMap((group) => group.sections);
 	// Hash links to the two preference areas still land on them.
-	const setupRequired = $derived(!data.installation.descriptor_path);
+	const setupRequired = $derived(
+		typeof data.setupRequired === 'boolean'
+			? data.setupRequired
+			: !data.installation?.descriptor_path
+	);
 	let activeSection = $state('preferences');
 	let pickerOpen = $state(false);
 	let pickerBar = $state<HTMLElement>();
@@ -209,8 +213,13 @@
 				</Notice>
 			{:else if !data.server.controlsAvailable}
 				<Notice title="Some controls are host-only">
-					Updates, restart and stop, login startup and uninstall are available from the Saturday
-					shortcut on the server computer.
+					{#if data.updateView}
+						Server restart and stop, login startup, access settings, Repair, Retry start, branch
+						moves and uninstall are available from the Saturday shortcut on the server computer.
+					{:else}
+						Updates, restart and stop, login startup and uninstall are available from the Saturday
+						shortcut on the server computer.
+					{/if}
 				</Notice>
 			{/if}
 			<div class="settings-group" role="group" aria-labelledby="group-general">
@@ -266,47 +275,49 @@
 							>{form.storageError}</Notice
 						>{/if}
 					<dl class="space-y-4">
-						<div class="space-y-2">
-							<div class="status-row">
-								<dt>Data directory</dt>
-								<dd>
-									<form method="POST" action="?/openFolder" use:enhance={enhanceWithFocus}>
+						{#if data.access.local && data.installation}
+							<div class="space-y-2">
+								<div class="status-row">
+									<dt>Data directory</dt>
+									<dd>
+										<form method="POST" action="?/openFolder" use:enhance={enhanceWithFocus}>
+											<Button
+												type="submit"
+												variant="outline"
+												disabled={!data.folderSupported || !data.access.local}>Open folder</Button
+											>
+										</form>
+									</dd>
+								</div>
+								<p
+									id="data_path"
+									class="rounded-[var(--r-group)] bg-muted px-3 py-2.5 font-mono text-sm break-all text-muted-foreground select-text"
+								>
+									{data.installation.data_root}
+								</p>
+							</div>
+							<div class="space-y-2">
+								<div class="status-row">
+									<dt>Database file</dt>
+									<dd>
 										<Button
-											type="submit"
 											variant="outline"
-											disabled={!data.folderSupported || !data.access.local}>Open folder</Button
+											aria-label="Copy database path"
+											onclick={() => copy('path', data.databasePath)}
 										>
-									</form>
-								</dd>
+											{#if copied === 'path'}<Check
+													data-icon="inline-start"
+												/>Copied{:else}<Clipboard data-icon="inline-start" />Copy path{/if}
+										</Button>
+									</dd>
+								</div>
+								<p
+									class="rounded-[var(--r-group)] bg-muted px-3 py-2.5 font-mono text-sm break-all text-muted-foreground select-text"
+								>
+									{data.databasePath}
+								</p>
 							</div>
-							<p
-								id="data_path"
-								class="rounded-[var(--r-group)] bg-muted px-3 py-2.5 font-mono text-sm break-all text-muted-foreground select-text"
-							>
-								{data.installation.data_root}
-							</p>
-						</div>
-						<div class="space-y-2">
-							<div class="status-row">
-								<dt>Database file</dt>
-								<dd>
-									<Button
-										variant="outline"
-										aria-label="Copy database path"
-										onclick={() => copy('path', data.databasePath)}
-									>
-										{#if copied === 'path'}<Check data-icon="inline-start" />Copied{:else}<Clipboard
-												data-icon="inline-start"
-											/>Copy path{/if}
-									</Button>
-								</dd>
-							</div>
-							<p
-								class="rounded-[var(--r-group)] bg-muted px-3 py-2.5 font-mono text-sm break-all text-muted-foreground select-text"
-							>
-								{data.databasePath}
-							</p>
-						</div>
+						{/if}
 						{#if data.fileSummary}
 							<div class="status-row">
 								<dt>Documents</dt>
@@ -320,8 +331,12 @@
 						{/if}
 					</dl>
 					<p class="text-sm text-muted-foreground">
-						Setup preserves existing storage paths. Managed installations share their installation
-						descriptor across the web app, CLI and MCP.
+						{#if data.access.local}
+							Setup preserves existing storage paths. Managed installations share their installation
+							descriptor across the web app, CLI and MCP.
+						{:else}
+							Storage paths and local folder controls are only shown on the server computer.
+						{/if}
 					</p>
 					<details class="disclosure disclosure-quiet">
 						<summary>Diagnostics</summary>
@@ -331,14 +346,25 @@
 								unversioned until the 0.1.0 release.
 							</p>
 							<dl class="grid gap-x-8 gap-y-4 text-sm sm:grid-cols-2">
-								{#each [['Installation', data.installation.installation_id], ['Installation descriptor', data.installation.descriptor_path ?? 'Source workspace; run npm run setup to persist identity'], ['Logs', data.installation.logs], ['Development build', data.buildInfo.id], ['Database schema', data.diagnostics.databaseVersion], ['Database format', data.diagnostics.databaseFormat], ['File manifest version', data.diagnostics.manifestVersion ?? 'Unavailable'], ['File manifest format', data.diagnostics.manifestFormat ?? 'Unavailable'], ['Database', data.diagnostics.databasePaths.database], ['Database backups', data.diagnostics.databasePaths.backups], ['Database restore staging', data.diagnostics.databasePaths.restore], ['Files', data.diagnostics.filePaths.root], ['File backups', data.diagnostics.filePaths.backups], ['File recovery state', data.diagnostics.filePaths.state]] as [label, value] (label)}
-									<div class="min-w-0">
-										<dt class="font-medium">{label}</dt>
-										<dd class="mt-1 font-mono break-all text-muted-foreground select-text">
-											{value}
-										</dd>
-									</div>
-								{/each}
+								{#if data.access.local && data.installation}
+									{#each [['Installation', data.installation.installation_id], ['Installation descriptor', data.installation.descriptor_path ?? 'Source workspace; run npm run setup to persist identity'], ['Logs', data.installation.logs], ['Development build', data.buildInfo.id], ['Database schema', data.diagnostics.databaseVersion], ['Database format', data.diagnostics.databaseFormat], ['File manifest version', data.diagnostics.manifestVersion ?? 'Unavailable'], ['File manifest format', data.diagnostics.manifestFormat ?? 'Unavailable'], ['Database', data.diagnostics.databasePaths.database], ['Database backups', data.diagnostics.databasePaths.backups], ['Database restore staging', data.diagnostics.databasePaths.restore], ['Files', data.diagnostics.filePaths.root], ['File backups', data.diagnostics.filePaths.backups], ['File recovery state', data.diagnostics.filePaths.state]] as [label, value] (label)}
+										<div class="min-w-0">
+											<dt class="font-medium">{label}</dt>
+											<dd class="mt-1 font-mono break-all text-muted-foreground select-text">
+												{value}
+											</dd>
+										</div>
+									{/each}
+								{:else}
+									{#each [['Build', data.buildInfo.id], ['Database schema', data.diagnostics?.databaseVersion ?? 'Unavailable'], ['Database format', data.diagnostics?.databaseFormat ?? 'Unavailable'], ['File manifest version', data.diagnostics?.manifestVersion ?? 'Unavailable'], ['File manifest format', data.diagnostics?.manifestFormat ?? 'Unavailable']] as [label, value] (label)}
+										<div class="min-w-0">
+											<dt class="font-medium">{label}</dt>
+											<dd class="mt-1 font-mono break-all text-muted-foreground select-text">
+												{value}
+											</dd>
+										</div>
+									{/each}
+								{/if}
 							</dl>
 						</div>
 					</details>
@@ -350,14 +376,14 @@
 				<PasswordSettings
 					access={data.access}
 					error={form?.accessError}
-					setupRequired={!data.installation.descriptor_path}
+					{setupRequired}
 					lanActive={data.network.effective_allow_lan === true}
 				/>
 				<LanSettings
 					network={data.network}
 					local={data.access.local}
 					controlsAvailable={data.server.controlsAvailable}
-					setupRequired={!data.installation.descriptor_path}
+					{setupRequired}
 					error={form?.lanError}
 					saved={form?.lanSaved}
 					lifecycle={serverState}

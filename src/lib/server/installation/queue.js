@@ -84,7 +84,8 @@ async function enqueueWorkerOperation(
 		branch_switch = null,
 		source = null,
 		retry_pdf = false,
-		wait_for_disconnect = false
+		wait_for_disconnect = false,
+		initiated_by = 'local'
 	},
 	{ spawnWorker } = {}
 ) {
@@ -152,6 +153,7 @@ async function enqueueWorkerOperation(
 		source: source ? resolve(source) : null,
 		retry_pdf,
 		wait_for_disconnect: operation === 'update' && wait_for_disconnect === true,
+		initiated_by: initiated_by === 'lan' ? 'lan' : 'local',
 		worker,
 		log: join(paths.root, `${id}.log`)
 	};
@@ -193,7 +195,7 @@ async function enqueueWorkerOperation(
 }
 export async function queueCheckedUpdate(
 	{ checkId, confirm = false, waitForDisconnect = false, retryPdf = false } = {},
-	{ expectedServerGeneration, spawnWorker, config: explicitConfig } = {}
+	{ expectedServerGeneration, initiatedBy = 'local', spawnWorker, config: explicitConfig } = {}
 ) {
 	if (confirm !== true)
 		throw branchError('CONFIRM_REQUIRED', 'Confirm the installation operation.');
@@ -263,7 +265,24 @@ export async function queueCheckedUpdate(
 				'This candidate does not support strict-port update restarts. Keep the current build or choose a newer build.'
 			);
 		const server = serverSummary();
-		if (
+		const savedAccess = readAccessSettings();
+		if (initiatedBy === 'lan') {
+			if (
+				!server.managed ||
+				typeof expectedServerGeneration !== 'string' ||
+				!expectedServerGeneration ||
+				server.generation !== expectedServerGeneration
+			)
+				throw branchError(
+					'SERVER_GENERATION_MISMATCH',
+					'Saturday restarted or is not running under its managed launcher. Refresh Settings and try again.'
+				);
+			if (!savedAccess.allow_lan || !savedAccess.password || !server.allow_lan)
+				throw branchError(
+					'LAN_ACCESS_REVOKED',
+					'LAN updates require saved and running LAN mode with password login enabled.'
+				);
+		} else if (
 			expectedServerGeneration !== undefined &&
 			expectedServerGeneration !== null &&
 			(!server.managed || server.generation !== expectedServerGeneration)
@@ -273,7 +292,6 @@ export async function queueCheckedUpdate(
 				'Saturday restarted since this page loaded. Refresh Settings and try again.'
 			);
 		if (server.managed) {
-			const savedAccess = readAccessSettings();
 			if (Boolean(savedAccess.allow_lan) !== Boolean(server.allow_lan))
 				throw branchError(
 					'LAN_RESTART_REQUIRED',
@@ -302,7 +320,8 @@ export async function queueCheckedUpdate(
 				previous_build: buildSnapshot(config),
 				target_build: targetSnapshot(check.target),
 				retry_pdf: retryPdf,
-				wait_for_disconnect: waitForDisconnect
+				wait_for_disconnect: waitForDisconnect,
+				initiated_by: initiatedBy === 'lan' ? 'lan' : 'local'
 			},
 			{ spawnWorker }
 		);

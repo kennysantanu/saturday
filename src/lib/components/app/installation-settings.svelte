@@ -7,7 +7,10 @@
 	import {
 		activeInstallationStates,
 		createProgressGuard,
-		pollInstallationProgress
+		lanAccessUnavailableMessage,
+		pollInstallationProgress,
+		signinUpdateReturnUrl,
+		statusUnavailableMessage
 	} from '$lib/installation-progress.js';
 	import { parseReleaseNotes } from '$lib/release-notes.js';
 	import ConfirmDialog from './confirm-dialog.svelte';
@@ -80,6 +83,8 @@
 			? selectedRef
 			: (form?.branchReview?.target?.ref ?? data.branchSwitch?.review?.target?.ref ?? '')
 	);
+	const isLocal = $derived(Boolean(data.access?.local));
+	const installationMode = $derived(data.installation?.mode ?? data.installationMode ?? 'source');
 	const activeOperation = $derived(
 		installationProgress ||
 			recoveredOperation ||
@@ -90,7 +95,29 @@
 	function viewFromProgress(progress: any, fallback: any) {
 		if (!progress || typeof progress !== 'object') return fallback;
 		const connectionLost = Boolean(progress.connectionLost);
+		const statusUnavailable = Boolean(progress.statusUnavailable);
 		const lastConfirmedStep = progress.lastConfirmedStep || progress.step || '';
+		const base = fallback || {};
+		if (statusUnavailable) {
+			const accessDenied = Boolean(progress.accessDenied);
+			return {
+				...base,
+				state: 'updating',
+				phase: progress.status || 'restarting',
+				tone: 'error',
+				title: accessDenied ? 'LAN update status unavailable' : 'Status unavailable',
+				reason:
+					progress.statusUnavailableMessage ||
+					(accessDenied ? lanAccessUnavailableMessage : statusUnavailableMessage),
+				step: lastConfirmedStep || progress.step || null,
+				operation: { ...(base.operation || {}), ...progress },
+				action: { kind: 'refresh', label: 'Check status again' },
+				connectionLost: !accessDenied,
+				statusUnavailable: true,
+				accessDenied,
+				lastConfirmedStep
+			};
+		}
 		if (
 			progress.update_view &&
 			typeof progress.update_view === 'object' &&
@@ -99,10 +126,10 @@
 			return {
 				...progress.update_view,
 				connectionLost,
+				statusUnavailable: false,
 				lastConfirmedStep: lastConfirmedStep || progress.update_view.step || ''
 			};
 		}
-		const base = fallback || {};
 		const status = progress.status;
 		if (
 			status === 'restart_failed' ||
@@ -119,11 +146,16 @@
 				state: 'restart_failed',
 				tone: 'error',
 				title: 'Restart failed',
-				reason: `Saturday installed ${built}, but could not verify its restart on the original address. ${progress.error || progress.step || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'}`,
+				reason: isLocal
+					? `Saturday installed ${built}, but could not verify its restart on the original address. ${progress.error || progress.step || 'The previous restart stopped before verification finished. Inspect server logs before retrying.'}`
+					: `Saturday installed ${built}, but could not verify its restart on the original address. Use an already configured host-admin connection on the server computer for status, Retry start or Repair.`,
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
-				action: { kind: 'retry_start', label: 'Retry start', operationId: progress.id },
-				connectionLost: false
+				action: isLocal
+					? { kind: 'retry_start', label: 'Retry start', operationId: progress.id }
+					: { kind: 'none' },
+				connectionLost: false,
+				statusUnavailable: false
 			};
 		}
 		if (
@@ -141,7 +173,8 @@
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
 				action: { kind: 'check', label: 'Check again' },
-				connectionLost: false
+				connectionLost: false,
+				statusUnavailable: false
 			};
 		}
 		if (status === 'recovery_required' || status === 'interrupted') {
@@ -150,16 +183,18 @@
 				state: 'recovery_required',
 				tone: 'error',
 				title: 'Repair needed',
-				reason:
-					progress.operation === 'uninstall'
+				reason: !isLocal
+					? 'The operation stopped partway and needs host Repair. Use an already configured host-admin connection on the server computer for status or Repair; your data is preserved.'
+					: progress.operation === 'uninstall'
 						? 'The uninstall stopped partway. Some integrations or files may already have been removed. Run Repair to inspect or finish safely; it never resets records.'
 						: progress.reset_data
 							? 'The branch move stopped partway. Installation data may already have been cleared. Keep your downloaded backup. Run Repair to finish preparing the selected branch; Repair will not restore the downloaded backup automatically.'
 							: 'The operation stopped partway. Your data is retained, and recovery snapshots are kept. Run Repair to finish safely; it never resets records.',
 				step: progress.step ?? null,
 				operation: { ...(base.operation || {}), ...progress },
-				action: { kind: 'repair', label: 'Repair now' },
-				connectionLost: false
+				action: isLocal ? { kind: 'repair', label: 'Repair now' } : { kind: 'none' },
+				connectionLost: false,
+				statusUnavailable: false
 			};
 		}
 		if (status === 'complete') {
@@ -309,7 +344,7 @@
 			update_view: view
 		};
 	}
-	async function checkStatusAgain() {
+	async function checkStatusAgain({ fromLostStart = false } = {}) {
 		if (statusCheckPending) return;
 		statusCheckPending = true;
 		const seq = statusGuard.begin();
@@ -318,17 +353,51 @@
 			currentOp && activeInstallationStates.includes(currentOp.status) && !currentOp.error
 		);
 		const fallbackPollUrl =
-			!data.access.password_enabled && currentActive
+			isLocal && !data.access.password_enabled && currentActive
 				? currentOp?.poll_url || currentOp?.pollUrl || null
 				: null;
+		const statusPath = isLocal
+			? '/settings/installation?view=1'
+			: '/settings/installation?scope=update';
 		let recovered = false;
 		try {
 			try {
-				const response = await fetch('/settings/installation?view=1', {
+				const response = await fetch(statusPath, {
 					credentials: 'include',
 					cache: 'no-store',
+					headers: { accept: 'application/json' },
 					signal: AbortSignal.timeout(4000)
 				});
+				if (!isLocal && response.status === 401) {
+					window.location.assign(signinUpdateReturnUrl);
+					return;
+				}
+				if (!isLocal && response.status === 403) {
+					const lastStep =
+						installationProgress?.lastConfirmedStep ||
+						installationProgress?.step ||
+						effectiveUpdateView?.step ||
+						'';
+					installationProgress = {
+						...(installationProgress ||
+							effectiveUpdateView?.operation || {
+								id: 'lan-update',
+								revision: 1,
+								operation: 'update',
+								status: 'restarting'
+							}),
+						update_view: null,
+						step: lastStep,
+						lastConfirmedStep: lastStep,
+						connectionLost: false,
+						statusUnavailable: true,
+						accessDenied: true,
+						statusUnavailableMessage: lanAccessUnavailableMessage
+					};
+					recoveredOperation = null;
+					liveView = null;
+					return;
+				}
 				checkAuthResponse(response);
 				if (response.ok) {
 					const payload = await response.json();
@@ -337,12 +406,13 @@
 						const incomingOp = payload.operation || payload;
 						if (statusGuard.accept(incomingOp, seq)) {
 							dismissFormError = true;
-							liveView = { ...payload, connectionLost: false };
+							liveView = { ...payload, connectionLost: false, statusUnavailable: false };
 							const activeSeed = operationSeedFromView(payload);
 							if (activeSeed) {
 								installationProgress = {
 									...activeSeed,
 									connectionLost: false,
+									statusUnavailable: false,
 									lastConfirmedStep: activeSeed.step || currentOp?.lastConfirmedStep || ''
 								};
 								recoveredOperation = activeSeed;
@@ -356,7 +426,7 @@
 					}
 				}
 			} catch {
-				// Same-origin server may be stopped during an active passwordless update; fall back below.
+				// Same-origin server may be stopped during an active update; fall back below on local.
 			}
 			if (!recovered && fallbackPollUrl) {
 				try {
@@ -373,6 +443,7 @@
 							installationProgress = {
 								...payload,
 								connectionLost: false,
+								statusUnavailable: false,
 								lastConfirmedStep: payload.step || currentOp?.lastConfirmedStep || ''
 							};
 							if (payload.update_view && !payload.error) liveView = payload.update_view;
@@ -402,7 +473,7 @@
 					installationProgress?.lastConfirmedStep ||
 					installationProgress?.step ||
 					effectiveUpdateView?.step ||
-					'';
+					(fromLostStart ? 'Update requested; waiting for Saturday to respond' : '');
 				if (installationProgress) {
 					installationProgress = {
 						...installationProgress,
@@ -410,6 +481,28 @@
 						lastConfirmedStep: lastStep,
 						connectionLost: true
 					};
+					if (
+						!isLocal &&
+						!pollingActive &&
+						activeInstallationStates.includes(installationProgress.status)
+					) {
+						recoveredOperation = installationProgress;
+						pollRestartNonce += 1;
+					}
+				} else if (fromLostStart && !isLocal) {
+					const pendingSeed = {
+						id: 'pending-lan-update',
+						revision: 1,
+						operation: 'update',
+						status: 'restarting',
+						step: lastStep,
+						lastConfirmedStep: lastStep,
+						connectionLost: true,
+						statusUnavailable: false
+					};
+					installationProgress = pendingSeed;
+					recoveredOperation = pendingSeed;
+					if (!pollingActive) pollRestartNonce += 1;
 				} else if (effectiveUpdateView) {
 					liveView = {
 						...effectiveUpdateView,
@@ -425,15 +518,15 @@
 	const branchCurrentRef = $derived(
 		effectiveBranchList?.current_ref ??
 			data.branchSwitch?.currentRef ??
-			data.installation.tracking_ref ??
-			(data.installation.release ? null : 'main')
+			data.installation?.tracking_ref ??
+			(data.installation?.release ? null : 'main')
 	);
 	const branchCurrentLabel = $derived(
 		branchCurrentRef ??
-			(data.installation.release ? `release ${data.installation.release}` : 'main')
+			(data.installation?.release ? `release ${data.installation.release}` : 'main')
 	);
 	const currentShortSha = $derived(
-		typeof data.installation.build?.commit === 'string' &&
+		typeof data.installation?.build?.commit === 'string' &&
 			/^[a-f0-9]{40}$/.test(data.installation.build.commit)
 			? data.installation.build.commit.slice(0, 12)
 			: 'unknown'
@@ -721,11 +814,14 @@
 		if (form?.serverOperation) void reconnectServer(form.serverOperation);
 	});
 	const seedOperation = $derived(
-		recoveredOperation || form?.installationOperation || data.installationOperation
+		recoveredOperation ||
+			form?.installationOperation ||
+			data.installationOperation ||
+			(!isLocal ? operationSeedFromView(baseUpdateView) : null)
 	);
 	const activePollKey = $derived(
 		seedOperation && activeInstallationStates.includes(seedOperation.status) && !seedOperation.error
-			? `${seedOperation.id}:${seedOperation.operation}:${seedOperation.poll_url || ''}:${pollRestartNonce}`
+			? `${seedOperation.id}:${seedOperation.operation}:${isLocal ? seedOperation.poll_url || '' : 'lan'}:${pollRestartNonce}`
 			: ''
 	);
 	$effect(() => {
@@ -739,19 +835,26 @@
 		void pollInstallationProgress({
 			initial: operation,
 			passwordLogin: data.access.password_enabled,
+			scope: isLocal ? 'local' : 'lan',
 			request: (path) =>
 				fetch(path, {
 					credentials: 'include',
 					cache: 'no-store',
-					signal: AbortSignal.timeout(2000)
+					headers: { accept: 'application/json' },
+					signal: AbortSignal.timeout(2500)
 				}),
 			navigate: (url) => window.location.assign(url),
 			report: (progress) => {
 				const seq = statusGuard.begin();
-				if (progress?.connectionLost || statusGuard.accept(progress, seq)) {
+				if (
+					progress?.connectionLost ||
+					progress?.statusUnavailable ||
+					statusGuard.accept(progress, seq)
+				) {
 					installationProgress = progress;
-					if (progress?.update_view && !progress?.error) liveView = progress.update_view;
-					else if (progress?.error) liveView = null;
+					if (progress?.update_view && !progress?.error && !progress?.statusUnavailable)
+						liveView = progress.update_view;
+					else if (progress?.error || progress?.statusUnavailable) liveView = null;
 				}
 			},
 			cancelled: () => cancelled
@@ -816,7 +919,9 @@
 						<p class="font-medium break-words text-foreground">{view.actionError}</p>
 					{/if}
 					<p class="break-words">{view.reason}</p>
-					{#if view.connectionLost}
+					{#if view.statusUnavailable && view.lastConfirmedStep}
+						<p class="text-sm">Last confirmed step: {view.lastConfirmedStep}</p>
+					{:else if view.connectionLost}
 						<p class="text-sm">
 							Connection lost while checking status. Last confirmed step: {view.lastConfirmedStep ||
 								view.step ||
@@ -897,7 +1002,7 @@
 			{#if view.state === 'checking'}
 				<Button type="button" variant="outline" disabled>Checking…</Button>
 			{:else if view.state === 'updating' || view.state === 'restarting'}
-				{#if view.connectionLost}
+				{#if view.connectionLost || view.statusUnavailable}
 					<Button
 						type="button"
 						variant="outline"
@@ -912,7 +1017,7 @@
 					<Button href="/settings#updates" variant="outline">Check status again</Button>
 				</noscript>
 			{:else if view.state === 'recovery_required'}
-				{#if view.liveSetupActive}
+				{#if view.liveSetupActive || !isLocal}
 					<Button
 						type="button"
 						variant="outline"
@@ -943,44 +1048,59 @@
 					</form>
 				{/if}
 			{:else if view.state === 'restart_failed'}
-				<form
-					method="POST"
-					action="?/retryUpdateStart"
-					use:enhance={withPending(() => async ({ result }) => {
-						installationProgress = null;
-						recoveredOperation = null;
-						liveView = null;
-						if (result.type === 'error') {
-							await checkStatusAgain();
-							return;
-						}
-						await applyAction(result);
-						await tick();
-						focusFirstError();
-					})}
-				>
-					<input type="hidden" name="operation_id" value={view.operation?.id || ''} />
-					<Button type="submit" variant="default">Retry start</Button>
-				</form>
-				<form
-					method="POST"
-					action="?/checkUpdates"
-					use:enhance={withPending(() => {
-						checkingUpdates = true;
-						liveView = null;
-						installationProgress = null;
-						recoveredOperation = null;
-						dismissFormError = true;
-						return async ({ update }) => {
-							checkingUpdates = false;
-							await update();
+				{#if isLocal}
+					<form
+						method="POST"
+						action="?/retryUpdateStart"
+						use:enhance={withPending(() => async ({ result }) => {
+							installationProgress = null;
+							recoveredOperation = null;
+							liveView = null;
+							if (result.type === 'error') {
+								await checkStatusAgain();
+								return;
+							}
+							await applyAction(result);
 							await tick();
 							focusFirstError();
-						};
-					})}
-				>
-					<Button type="submit" variant="outline">Check for updates</Button>
-				</form>
+						})}
+					>
+						<input type="hidden" name="operation_id" value={view.operation?.id || ''} />
+						<Button type="submit" variant="default">Retry start</Button>
+					</form>
+					<form
+						method="POST"
+						action="?/checkUpdates"
+						use:enhance={withPending(() => {
+							checkingUpdates = true;
+							liveView = null;
+							installationProgress = null;
+							recoveredOperation = null;
+							dismissFormError = true;
+							return async ({ update }) => {
+								checkingUpdates = false;
+								await update();
+								await tick();
+								focusFirstError();
+							};
+						})}
+					>
+						<Button type="submit" variant="outline">Check for updates</Button>
+					</form>
+				{:else}
+					<Button
+						type="button"
+						variant="outline"
+						class="updates-js-only"
+						disabled={statusCheckPending}
+						onclick={() => void checkStatusAgain()}
+					>
+						{statusCheckPending ? 'Checking status…' : 'Check status again'}
+					</Button>
+					<noscript>
+						<Button href="/settings#updates" variant="outline">Check status again</Button>
+					</noscript>
+				{/if}
 			{:else if view.state === 'available'}
 				<Button
 					bind:ref={updateButtonRef}
@@ -1008,42 +1128,46 @@
 				>
 					<Button type="submit" variant="outline">Check for updates</Button>
 				</form>
-				<form
-					method="POST"
-					action="?/installationOperation"
-					use:enhance={withPending(() => async ({ result }) => {
-						installationProgress = null;
-						recoveredOperation = null;
-						liveView = null;
-						await applyAction(result);
-						await tick();
-						focusFirstError();
-					})}
-				>
-					<input type="hidden" name="operation" value="repair" />
-					<Button type="submit" variant="outline">Repair installation</Button>
-				</form>
-			{:else if view.state === 'blocked' && view.blockedReason === 'lan_restart_required'}
-				<Button href="#server" variant="default">Go to Server settings</Button>
-				<form
-					method="POST"
-					action="?/checkUpdates"
-					use:enhance={withPending(() => {
-						checkingUpdates = true;
-						liveView = null;
-						installationProgress = null;
-						recoveredOperation = null;
-						dismissFormError = true;
-						return async ({ update }) => {
-							checkingUpdates = false;
-							await update();
+				{#if isLocal}
+					<form
+						method="POST"
+						action="?/installationOperation"
+						use:enhance={withPending(() => async ({ result }) => {
+							installationProgress = null;
+							recoveredOperation = null;
+							liveView = null;
+							await applyAction(result);
 							await tick();
 							focusFirstError();
-						};
-					})}
-				>
-					<Button type="submit" variant="outline">Check again</Button>
-				</form>
+						})}
+					>
+						<input type="hidden" name="operation" value="repair" />
+						<Button type="submit" variant="outline">Repair installation</Button>
+					</form>
+				{/if}
+			{:else if view.state === 'blocked' && view.blockedReason === 'lan_restart_required'}
+				{#if isLocal}
+					<Button href="#server" variant="default">Go to Server settings</Button>
+					<form
+						method="POST"
+						action="?/checkUpdates"
+						use:enhance={withPending(() => {
+							checkingUpdates = true;
+							liveView = null;
+							installationProgress = null;
+							recoveredOperation = null;
+							dismissFormError = true;
+							return async ({ update }) => {
+								checkingUpdates = false;
+								await update();
+								await tick();
+								focusFirstError();
+							};
+						})}
+					>
+						<Button type="submit" variant="outline">Check again</Button>
+					</form>
+				{/if}
 			{:else}
 				{#if view.action?.kind === 'check'}
 					<form
@@ -1068,7 +1192,7 @@
 						>
 					</form>
 				{/if}
-				{#if !(view.operation?.operation === 'uninstall' && view.operation?.status === 'complete')}
+				{#if isLocal && !(view.operation?.operation === 'uninstall' && view.operation?.status === 'complete')}
 					<form
 						method="POST"
 						action="?/installationOperation"
@@ -1095,7 +1219,7 @@
 				use:enhance={withPending(() => async ({ result }) => {
 					updateDialog = false;
 					if (result.type === 'error') {
-						await checkStatusAgain();
+						await checkStatusAgain({ fromLostStart: true });
 						return;
 					}
 					installationProgress = null;
@@ -1107,9 +1231,11 @@
 				})}
 			>
 				<input type="hidden" name="check_id" value={view.action?.checkId || view.check?.id || ''} />
-				<input type="hidden" name="server_generation" value={view.serverGeneration || ''} />
+				{#if isLocal}
+					<input type="hidden" name="server_generation" value={view.serverGeneration || ''} />
+					<input type="hidden" name="wait_for_disconnect" value="true" />
+				{/if}
 				<input type="hidden" name="confirm" value="true" />
-				<input type="hidden" name="wait_for_disconnect" value="true" />
 				<noscript>
 					<div class="mt-3 space-y-3 rounded-[var(--r-group)] border border-border p-4">
 						<p class="text-sm font-medium">
@@ -1140,10 +1266,17 @@
 			<Notice tone="error" title="Installation operation failed">{form.installationError}</Notice>
 		{/if}
 		<p class="text-sm text-muted-foreground">
-			Check for and install updates from the Saturday shortcut on the server computer.
+			{#if !isLocal && data.network?.restart_required}
+				Restart Saturday on the server computer to apply your LAN setting before using LAN updates.
+			{:else if !isLocal && !data.access?.password_enabled}
+				Enable password login on the server computer to check for and install updates from this
+				device, or use the Saturday shortcut on the server computer.
+			{:else}
+				Check for and install updates from the Saturday shortcut on the server computer.
+			{/if}
 		</p>
 	{/if}
-	{#if data.installation.mode === 'managed'}
+	{#if installationMode === 'managed'}
 		<details
 			class="disclosure disclosure-quiet"
 			open={effectiveAdvancedOpen}

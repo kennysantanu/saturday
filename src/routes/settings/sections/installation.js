@@ -11,6 +11,12 @@ import {
 	readAccessSettings,
 	sameOrigin
 } from '$lib/server/access-settings.js';
+import { reserveUpdateCheck, updateAccess } from '$lib/server/access-auth.js';
+import {
+	sanitizeLanServer,
+	sanitizeLanUpdateActionError,
+	sanitizeLanUpdateView
+} from '$lib/server/settings-filter.js';
 import { validServerSession, networkSummary } from '$lib/server/server-lifecycle.js';
 import { getInstallation } from '$lib/server/installation.js';
 import { applicationVersion, buildInfo } from '$lib/server/compatibility.js';
@@ -36,20 +42,27 @@ const {
 	setLoginStartup
 } = localPlatform;
 export function loadServer(event) {
-	const controlsAvailable = Boolean(process.env.SATURDAY_SERVER_TOKEN) && localBrowser(event);
+	const local = localBrowser(event);
+	const controlsAvailable = Boolean(process.env.SATURDAY_SERVER_TOKEN) && local;
 	let server;
 	try {
 		const summary = serverSummary();
-		server = controlsAvailable
-			? { ...summary, controlsAvailable: true }
-			: {
-					managed: summary.managed,
-					status: summary.status,
-					controlsAvailable: false,
-					error: summary.error
-				};
+		if (!local) {
+			server = sanitizeLanServer(summary);
+		} else {
+			server = controlsAvailable
+				? { ...summary, controlsAvailable: true }
+				: {
+						managed: summary.managed,
+						status: summary.status,
+						controlsAvailable: false,
+						error: summary.error
+					};
+		}
 	} catch (e) {
-		server = { managed: false, status: 'unavailable', controlsAvailable: false, error: e.message };
+		server = local
+			? { managed: false, status: 'unavailable', controlsAvailable: false, error: e.message }
+			: { managed: false, status: 'unavailable', controlsAvailable: false };
 	}
 	return server;
 }
@@ -100,8 +113,9 @@ async function buildAuthorizedUpdateView(
 export async function loadInstallationState(
 	installation,
 	server,
-	{ authorizedLoopback = false, network = null } = {}
+	{ authorizedLoopback = false, updateScope = null, network = null } = {}
 ) {
+	const scope = updateScope ?? (authorizedLoopback ? 'local' : 'none');
 	let installationOperation = null,
 		rawCheck = null,
 		updateCheck = null,
@@ -113,20 +127,15 @@ export async function loadInstallationState(
 		installationError = null,
 		deleteDataPaths = [],
 		deletionUnavailable = null;
-	if (authorizedLoopback) {
+	if (scope === 'local' || scope === 'lan') {
 		try {
-			installationOperation = operationStatus();
-			rawCheck = installedCheck();
-			updateCheck =
-				rawCheck && (!rawCheck.purpose || rawCheck.purpose === 'update') ? rawCheck : null;
-			updateCheckExpired = Boolean(
-				updateCheck?.checked_at && Date.now() - Date.parse(updateCheck.checked_at) > CHECK_TTL_MS
-			);
 			try {
 				const connection = await assistantConnectionNotice(installation);
 				assistantConnection = connection;
-				assistantConnected = connection.connected;
-				assistantNotice = connection.notice;
+				if (scope === 'local') {
+					assistantConnected = connection.connected;
+					assistantNotice = connection.notice;
+				}
 			} catch {
 				// Lease inspection is advisory; the controller still enforces disconnection.
 			}
@@ -136,17 +145,38 @@ export async function loadInstallationState(
 			} catch {
 				liveSetupActive = false;
 			}
-			updateView = readUpdateView(installation, {
+			let resolvedServer = server;
+			if (scope === 'lan') {
+				try {
+					resolvedServer = serverSummary();
+				} catch {
+					resolvedServer = server;
+				}
+			}
+			const rawView = readUpdateView(installation, {
 				currentBuild: { ...buildInfo, version: applicationVersion },
-				currentGeneration: process.env.SATURDAY_SERVER_GENERATION ?? server?.generation ?? null,
+				currentGeneration:
+					process.env.SATURDAY_SERVER_GENERATION ?? resolvedServer?.generation ?? null,
 				assistantConnection,
 				network,
-				server,
+				server: resolvedServer,
 				liveSetupActive
 			});
-			deleteDataPaths = ownedRemovalTargets(installation, true);
+			if (scope === 'local') {
+				installationOperation = operationStatus();
+				rawCheck = installedCheck();
+				updateCheck =
+					rawCheck && (!rawCheck.purpose || rawCheck.purpose === 'update') ? rawCheck : null;
+				updateCheckExpired = Boolean(
+					updateCheck?.checked_at && Date.now() - Date.parse(updateCheck.checked_at) > CHECK_TTL_MS
+				);
+				updateView = rawView;
+				deleteDataPaths = ownedRemovalTargets(installation, true);
+			} else {
+				updateView = rawView;
+			}
 		} catch (e) {
-			deletionUnavailable = e.message;
+			if (scope === 'local') deletionUnavailable = e.message;
 		}
 	}
 	let branchSwitch = null;
@@ -273,45 +303,109 @@ function branchActionError(e) {
 }
 export const installationActions = {
 	checkUpdates: async (event) => {
-		if (!installationAuthorized(event))
-			return fail(403, { installationError: 'Use this installation’s local browser session.' });
+		const access = updateAccess(event, { write: true });
+		if (!access.allowed) {
+			return fail(access.status, {
+				...(access.authRequired ? { auth_required: true } : {}),
+				installationError: access.authRequired
+					? 'Session expired — sign in, then retry.'
+					: 'Use this installation’s local browser session or signed-in LAN access.'
+			});
+		}
+		let releaseSlot;
 		try {
-			await checkUpdates();
-			return { updatesChecked: true, updateView: await buildAuthorizedUpdateView(event) };
+			releaseSlot = reserveUpdateCheck(event.getClientAddress(), { scope: access.scope });
 		} catch (e) {
 			let updateView = null;
 			try {
-				updateView = await buildAuthorizedUpdateView(event);
+				const view = await buildAuthorizedUpdateView(event);
+				updateView = access.scope === 'lan' ? sanitizeLanUpdateView(view) : view;
+			} catch {
+				// Keep action error even if state cannot be read.
+			}
+			return fail(e.status ?? 429, {
+				installationError: access.scope === 'lan' ? sanitizeLanUpdateActionError(e) : e.message,
+				...(updateView ? { updateView } : {})
+			});
+		}
+		try {
+			await checkUpdates();
+			const view = await buildAuthorizedUpdateView(event);
+			return {
+				updatesChecked: true,
+				updateView: access.scope === 'lan' ? sanitizeLanUpdateView(view) : view
+			};
+		} catch (e) {
+			let updateView = null;
+			try {
+				const view = await buildAuthorizedUpdateView(event);
+				updateView = access.scope === 'lan' ? sanitizeLanUpdateView(view) : view;
 			} catch {
 				// Keep action error even if state cannot be read.
 			}
 			return fail(409, {
-				installationError: e.message,
-				installationCode: e.code,
+				installationError: access.scope === 'lan' ? sanitizeLanUpdateActionError(e) : e.message,
+				...(access.scope === 'local' ? { installationCode: e.code } : {}),
 				...(updateView ? { updateView } : {})
 			});
+		} finally {
+			releaseSlot();
 		}
 	},
 	startUpdate: async (event) => {
-		if (!installationAuthorized(event))
-			return fail(403, { installationError: 'Use this installation’s local browser session.' });
+		const access = updateAccess(event, { write: true });
+		if (!access.allowed) {
+			return fail(access.status, {
+				...(access.authRequired ? { auth_required: true } : {}),
+				installationError: access.authRequired
+					? 'Session expired — sign in, then retry.'
+					: 'Use this installation’s local browser session or signed-in LAN access.'
+			});
+		}
 		try {
 			const values = await event.request.formData();
 			const rawCheckId = values.get('check_id');
 			const checkId = typeof rawCheckId === 'string' ? rawCheckId : '';
+			const confirm = values.get('confirm') === 'true';
+			if (access.scope === 'lan') {
+				const keys = [...values.keys()];
+				if (keys.some((key) => key !== 'check_id' && key !== 'confirm')) {
+					return fail(400, {
+						installationError: 'Invalid update request.'
+					});
+				}
+				const expectedServerGeneration = process.env.SATURDAY_SERVER_GENERATION || '';
+				await queueCheckedUpdate(
+					{
+						checkId,
+						confirm,
+						waitForDisconnect: true
+					},
+					{
+						expectedServerGeneration,
+						initiatedBy: 'lan'
+					}
+				);
+				const view = await buildAuthorizedUpdateView(event);
+				return {
+					updateView: sanitizeLanUpdateView(view)
+				};
+			}
 			const rawGeneration = values.get('server_generation');
 			const expectedServerGeneration =
-				typeof rawGeneration === 'string' && rawGeneration ? rawGeneration : undefined;
+				typeof rawGeneration === 'string' && rawGeneration
+					? rawGeneration
+					: process.env.SATURDAY_SERVER_GENERATION || undefined;
 			const waitForDisconnect = values.has('wait_for_disconnect')
 				? values.get('wait_for_disconnect') === 'true'
 				: true;
 			const result = await queueCheckedUpdate(
 				{
 					checkId,
-					confirm: values.get('confirm') === 'true',
+					confirm,
 					waitForDisconnect
 				},
-				{ expectedServerGeneration }
+				{ expectedServerGeneration, initiatedBy: 'local' }
 			);
 			return {
 				installationOperation: result,
@@ -320,13 +414,14 @@ export const installationActions = {
 		} catch (e) {
 			let updateView = null;
 			try {
-				updateView = await buildAuthorizedUpdateView(event);
+				const view = await buildAuthorizedUpdateView(event);
+				updateView = access.scope === 'lan' ? sanitizeLanUpdateView(view) : view;
 			} catch {
 				// Keep action error even if state cannot be read.
 			}
 			return fail(409, {
-				installationError: e.message,
-				installationCode: e.code,
+				installationError: access.scope === 'lan' ? sanitizeLanUpdateActionError(e) : e.message,
+				...(access.scope === 'local' ? { installationCode: e.code } : {}),
 				...(updateView ? { updateView } : {})
 			});
 		}

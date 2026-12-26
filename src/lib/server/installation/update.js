@@ -626,15 +626,17 @@ export function readUpdateView(
 								? 'Assistant connection unverified'
 								: operation.error_code === 'RETIRE_FAILED'
 									? 'Assistant disconnect incomplete'
-									: operation.error_code === 'MCP_CONNECTED'
-										? operation.error?.startsWith('Could not verify')
-											? 'Assistant connection unverified'
-											: operation.error?.includes('role: web')
-												? 'Saturday web server still running'
-												: 'Assistant still connected'
-										: operation.operation === 'update'
-											? 'Update failed'
-											: 'Installation operation failed';
+									: operation.error_code === 'LAN_ACCESS_REVOKED'
+										? 'LAN access changed before update'
+										: operation.error_code === 'MCP_CONNECTED'
+											? operation.error?.startsWith('Could not verify')
+												? 'Assistant connection unverified'
+												: operation.error?.includes('role: web')
+													? 'Saturday web server still running'
+													: 'Assistant still connected'
+											: operation.operation === 'update'
+												? 'Update failed'
+												: 'Installation operation failed';
 			return {
 				...base,
 				state: 'failed',
